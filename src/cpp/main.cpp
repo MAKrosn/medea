@@ -9,18 +9,29 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <array>
 #include <string>
 #include <vector>
 
-static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t isRunning = 1;
 
-static void on_signal(int) { g_running = 0; }
+static void onSignal(int) { isRunning = 0; }
 
-static bool run(const std::vector<std::string> &args)
+struct Frame {
+    uint8_t type = 0;
+    uint8_t subtype = 0;
+    std::array<uint8_t, 6> receiver{};
+    bool hasTransmitter = false;
+    std::array<uint8_t, 6> transmitter{};
+    std::vector<uint8_t> bytes;
+};
+
+static bool runCommand(const std::vector<std::string> &args)
 {
     pid_t pid = fork();
     if (pid < 0)
@@ -38,24 +49,24 @@ static bool run(const std::vector<std::string> &args)
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static bool set_monitor(const std::string &ifname, int channel)
+static bool setMonitor(const std::string &ifname, int channel)
 {
-    if (!run({"ip", "link", "set", ifname, "down"}) ||
-        !run({"iw", "dev", ifname, "set", "type", "monitor"}) ||
-        !run({"ip", "link", "set", ifname, "up"}))
+    if (!runCommand({"ip", "link", "set", ifname, "down"}) ||
+        !runCommand({"iw", "dev", ifname, "set", "type", "monitor"}) ||
+        !runCommand({"ip", "link", "set", ifname, "up"}))
         return false;
     return channel <= 0 ||
-           run({"iw", "dev", ifname, "set", "channel", std::to_string(channel)});
+           runCommand({"iw", "dev", ifname, "set", "channel", std::to_string(channel)});
 }
 
-static void restore_managed(const std::string &ifname)
+static void restoreManaged(const std::string &ifname)
 {
-    run({"ip", "link", "set", ifname, "down"});
-    run({"iw", "dev", ifname, "set", "type", "managed"});
-    run({"ip", "link", "set", ifname, "up"});
+    runCommand({"ip", "link", "set", ifname, "down"});
+    runCommand({"iw", "dev", ifname, "set", "type", "managed"});
+    runCommand({"ip", "link", "set", ifname, "up"});
 }
 
-static const char *type_name(unsigned type)
+static const char *typeName(unsigned type)
 {
     switch (type) {
     case 0: return "mgmt";
@@ -65,30 +76,42 @@ static const char *type_name(unsigned type)
     }
 }
 
-static void print_mac(const uint8_t *m)
+static void printMac(const std::array<uint8_t, 6> &mac)
 {
-    printf("%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+    printf("%02x:%02x:%02x:%02x:%02x:%02x",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-static void handle_frame(const uint8_t *buf, ssize_t len)
+static bool parseFrame(const uint8_t *buf, size_t len, Frame &frame)
 {
     // Radiotap header: version(1) pad(1) length(2, little endian)
     if (len < 4 || buf[0] != 0)
-        return;
+        return false;
     size_t rt_len = buf[2] | (buf[3] << 8);
-    if (rt_len + 10 > static_cast<size_t>(len))
-        return;
+    if (rt_len > len || len - rt_len < 10)
+        return false;
 
     const uint8_t *f = buf + rt_len;
-    unsigned type = (f[0] >> 2) & 0x3;
-    unsigned subtype = (f[0] >> 4) & 0xf;
+    const size_t frameLen = len - rt_len;
+    frame.type = (f[0] >> 2) & 0x3;
+    frame.subtype = (f[0] >> 4) & 0xf;
+    std::copy_n(f + 4, frame.receiver.size(), frame.receiver.begin());
 
-    printf("%-4s sub=%-2u len=%-5zd ra=", type_name(type), subtype,
-           len - static_cast<ssize_t>(rt_len));
-    print_mac(f + 4);
-    if (static_cast<size_t>(len) >= rt_len + 16) {
+    frame.hasTransmitter = frame.type != 1 && frameLen >= 16;
+    if (frame.hasTransmitter)
+        std::copy_n(f + 10, frame.transmitter.size(), frame.transmitter.begin());
+    frame.bytes.assign(f, f + frameLen);
+    return true;
+}
+
+static void printFrame(const Frame &frame)
+{
+    printf("%-4s sub=%-2u len=%-5zu ra=", typeName(frame.type), frame.subtype,
+           frame.bytes.size());
+    printMac(frame.receiver);
+    if (frame.hasTransmitter) {
         printf(" ta=");
-        print_mac(f + 10);
+        printMac(frame.transmitter);
     }
     printf("\n");
 }
@@ -113,16 +136,16 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (!set_monitor(ifname, channel)) {
+    if (!setMonitor(ifname, channel)) {
         fprintf(stderr, "failed to enable monitor mode on %s\n", ifname.c_str());
-        restore_managed(ifname);
+        restoreManaged(ifname);
         return 1;
     }
 
     int sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
     if (sock < 0) {
         perror("socket");
-        restore_managed(ifname);
+        restoreManaged(ifname);
         return 1;
     }
 
@@ -133,28 +156,30 @@ int main(int argc, char **argv)
     if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
         perror("bind");
         close(sock);
-        restore_managed(ifname);
+        restoreManaged(ifname);
         return 1;
     }
 
     // No SA_RESTART so recv() is interrupted by Ctrl+C
     struct sigaction sa{};
-    sa.sa_handler = on_signal;
+    sa.sa_handler = onSignal;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
 
     printf("listening on %s (monitor mode), Ctrl+C to stop\n", ifname.c_str());
 
     std::vector<uint8_t> buf(65536);
-    while (g_running) {
+    while (isRunning) {
         ssize_t n = recv(sock, buf.data(), buf.size(), 0);
         if (n < 0)
             continue;
-        handle_frame(buf.data(), n);
+        Frame frame;
+        if (parseFrame(buf.data(), static_cast<size_t>(n), frame))
+            printFrame(frame);
     }
 
     close(sock);
-    restore_managed(ifname);
+    restoreManaged(ifname);
     printf("\nrestored %s to managed mode\n", ifname.c_str());
     return 0;
 }
