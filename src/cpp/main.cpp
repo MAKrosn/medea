@@ -1,13 +1,15 @@
 // Puts a WLAN interface into monitor mode and passively maps observed networks.
 // Requires root (CAP_NET_ADMIN + CAP_NET_RAW) and the `ip` and `iw` tools.
-// Usage: medea <interface> [channel] [--frames]
+// Usage: medea <interface> [channel] [--frames] [--dwell-ms <milliseconds>]
 #include <arpa/inet.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -18,18 +20,64 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <limits>
 #include <optional>
-#include <set>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include <FrameParser.hpp>
+#include <ChannelHopper.hpp>
 #include <NetworkMapModule.hpp>
+#include <NetworkMapView.hpp>
 
 
 static volatile sig_atomic_t isRunning = 1;
 
 static void onSignal(int) { isRunning = 0; }
+
+class TerminalInput {
+public:
+    TerminalInput()
+    {
+        if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) ||
+            tcgetattr(STDIN_FILENO, &original_) != 0)
+            return;
+        auto input = original_;
+        input.c_lflag &= ~(ICANON | ECHO);
+        input.c_cc[VMIN] = 0;
+        input.c_cc[VTIME] = 0;
+        active_ = tcsetattr(STDIN_FILENO, TCSANOW, &input) == 0;
+    }
+
+    ~TerminalInput()
+    {
+        if (active_)
+            tcsetattr(STDIN_FILENO, TCSANOW, &original_);
+    }
+
+    bool active() const { return active_; }
+
+private:
+    termios original_{};
+    bool active_ = false;
+};
+
+static StatisticsScreenOptions screenOptions(size_t page,
+                                             const std::deque<std::string>& frames)
+{
+    StatisticsScreenOptions options;
+    options.page = page;
+    options.recentFrames.assign(frames.begin(), frames.end());
+    if (isatty(STDOUT_FILENO)) {
+        winsize dimensions{};
+        const bool known = ioctl(STDOUT_FILENO, TIOCGWINSZ, &dimensions) == 0;
+        options.columns = known && dimensions.ws_col ? dimensions.ws_col : 80;
+        options.rows = known && dimensions.ws_row ? dimensions.ws_row : 24;
+    }
+    return options;
+}
 
 
 static bool runCommand(const std::vector<std::string> &args)
@@ -51,6 +99,88 @@ static bool runCommand(const std::vector<std::string> &args)
             return false;
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// Read iw's output directly, keeping arguments out of a shell and bounding
+// captured output. Discovery completes before changing the interface mode.
+static std::optional<std::string> commandOutput(const std::vector<std::string> &args)
+{
+    int descriptors[2];
+    if (pipe(descriptors) < 0)
+        return std::nullopt;
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(descriptors[0]);
+        close(descriptors[1]);
+        return std::nullopt;
+    }
+    if (pid == 0) {
+        close(descriptors[0]);
+        if (descriptors[1] != STDOUT_FILENO) {
+            if (dup2(descriptors[1], STDOUT_FILENO) < 0)
+                _exit(127);
+            close(descriptors[1]);
+        }
+        std::vector<char *> argv;
+        for (const auto &argument : args)
+            argv.push_back(const_cast<char *>(argument.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(descriptors[1]);
+    std::string output;
+    constexpr size_t maximumOutput = 2 * 1024 * 1024;
+    bool complete = true;
+    char buffer[4096];
+    for (;;) {
+        const ssize_t length = read(descriptors[0], buffer, sizeof(buffer));
+        if (length == 0)
+            break;
+        if (length < 0) {
+            if (errno == EINTR)
+                continue;
+            complete = false;
+            break;
+        }
+        const size_t count = static_cast<size_t>(length);
+        if (count <= maximumOutput - output.size())
+            output.append(buffer, count);
+        else
+            complete = false;
+        // Continue draining even on overflow so the child cannot fill the pipe.
+    }
+    close(descriptors[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return std::nullopt;
+    }
+    if (!complete || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return std::nullopt;
+    return output;
+}
+
+static std::optional<std::vector<WirelessChannel>> discoverChannels(const std::string &ifname)
+{
+    const auto interfaceInfo = commandOutput({"iw", "dev", ifname, "info"});
+    const auto wiphy = interfaceInfo ? parseWiphyIndex(*interfaceInfo) : std::nullopt;
+    if (!wiphy) {
+        fprintf(stderr, "could not discover the wireless PHY for %s\n", ifname.c_str());
+        return std::nullopt;
+    }
+    // Address the PHY by index, including when it has been renamed.
+    const auto phyInfo = commandOutput({"iw", "phy#" + std::to_string(*wiphy), "info"});
+    if (!phyInfo) {
+        fprintf(stderr, "could not read supported channels for %s\n", ifname.c_str());
+        return std::nullopt;
+    }
+    auto channels = parseSupportedChannels(*phyInfo);
+    if (channels.empty()) {
+        fprintf(stderr, "no enabled channels found for %s\n", ifname.c_str());
+        return std::nullopt;
+    }
+    return channels;
 }
 
 static bool setMonitor(const std::string &ifname, int channel)
@@ -81,25 +211,7 @@ static const char *typeName(unsigned type)
     }
 }
 
-static void printMac(const std::array<uint8_t, 6> &mac)
-{
-    printf("%02x:%02x:%02x:%02x:%02x:%02x",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-}
-
-static void printFrame(const Frame &frame)
-{
-    printf("%-4s sub=%-2u len=%-5zu ra=", typeName(frame.type), frame.subtype,
-           frame.bytes.size());
-    printMac(frame.receiver);
-    if (frame.hasTransmitter) {
-        printf(" ta=");
-        printMac(frame.transmitter);
-    }
-    printf("\n");
-}
-
-static std::string macText(const MacAddress &mac)
+static std::string macText(const std::array<uint8_t, 6> &mac)
 {
     char text[18];
     std::snprintf(text, sizeof(text), "%02x:%02x:%02x:%02x:%02x:%02x",
@@ -107,150 +219,64 @@ static std::string macText(const MacAddress &mac)
     return text;
 }
 
-// SSIDs are arbitrary bytes. Escape them before writing to a terminal, and
-// bound the display width so a malformed name cannot overwhelm the table.
-static std::string ssidText(const std::optional<std::string> &ssid)
+static std::string frameText(const Frame &frame)
 {
-    if (!ssid)
-        return "<unknown>";
-    if (ssid->empty())
-        return "<hidden>";
-    std::string result;
-    const size_t inputLength = std::min<size_t>(ssid->size(), 32);
-    for (size_t i = 0; i < inputLength; ++i) {
-        const unsigned char byte = static_cast<unsigned char>((*ssid)[i]);
-        std::string next;
-        if (byte >= 0x20 && byte <= 0x7e && byte != '\\') {
-            next.push_back(static_cast<char>(byte));
-        } else {
-            char escaped[5];
-            std::snprintf(escaped, sizeof(escaped), "\\x%02x", byte);
-            next = escaped;
+    std::ostringstream out;
+    out << typeName(frame.type) << " sub=" << static_cast<unsigned>(frame.subtype)
+        << " len=" << frame.bytes.size() << " ra=" << macText(frame.receiver);
+    if (frame.hasTransmitter) {
+        out << " ta=" << macText(frame.transmitter);
+    }
+    if (frame.bytes.size() >= 2) {
+        const uint8_t flags = frame.bytes[1];
+        const bool toDs = (flags & 1) != 0;
+        const bool fromDs = (flags & 2) != 0;
+        out << " tods=" << toDs << " fromds=" << fromDs
+            << " protected=" << ((flags & 0x40) != 0)
+            << " retry=" << ((flags & 0x08) != 0) << " bssid=";
+        std::optional<MacAddress> bssid;
+        if ((frame.type == 0 || frame.type == 2) && !toDs && !fromDs &&
+            frame.bytes.size() >= 24) {
+            MacAddress address{};
+            std::copy_n(frame.bytes.begin() + 16, address.size(), address.begin());
+            bssid = address;
+        } else if (frame.type == 2 && toDs != fromDs) {
+            bssid = toDs ? frame.receiver : frame.transmitter;
+        } else if (frame.type == 1 &&
+                   frame.subtype == static_cast<uint8_t>(ControlSubtype::PowerSavePoll)) {
+            bssid = frame.receiver;
         }
-        if (result.size() + next.size() > 21) {
-            result += "...";
-            return result;
-        }
-        result += next;
+        if (bssid)
+            out << macText(*bssid);
+        else
+            out << '-';
     }
-    if (ssid->size() > inputLength)
-        result += "...";
-    return result;
-}
-
-static const char *roleName(NetworkRole role)
-{
-    switch (role) {
-    case NetworkRole::AccessPoint: return "AP";
-    case NetworkRole::AdHoc: return "ad hoc";
-    default: return "unknown";
-    }
-}
-
-static const char *evidenceName(LinkEvidence evidence)
-{
-    switch (evidence) {
-    case LinkEvidence::AssociationRequested: return "assoc requested";
-    case LinkEvidence::AssociationSucceeded: return "assoc succeeded";
-    case LinkEvidence::DisconnectObserved: return "disconnect seen";
-    default: return "data observed";
-    }
-}
-
-static double secondsSince(NetworkMapModule::TimePoint now,
-                           NetworkMapModule::TimePoint previous)
-{
-    return std::max(0.0, std::chrono::duration<double>(now - previous).count());
+    if (frame.frequencyMhz)
+        out << " freq=" << *frame.frequencyMhz << "MHz";
+    if (frame.headerOnly)
+        out << " header-only";
+    return out.str();
 }
 
 static void printNetworkMap(const NetworkSnapshot &snapshot,
                             NetworkMapModule::TimePoint now,
-                            const std::string &ifname, int channel, bool terminal)
+                            const std::string &ifname, const std::string &captureStatus,
+                            bool hopping, const StatisticsScreenOptions& options)
 {
-    if (terminal)
-        printf("\033[2J\033[H");
-    printf("Network map on %s (monitor mode", ifname.c_str());
-    if (channel > 0)
-        printf(", channel %d", channel);
-    printf(") | %zu networks, %zu stations, %llu captured frames\n",
-           snapshot.networks.size(), snapshot.stations.size(),
-           static_cast<unsigned long long>(snapshot.observedFrames));
-    printf("Captured activity: rolling 5 seconds; recent stations: last 10 seconds.\n");
-    printf("%-17s  %-24s %-7s %5s %4s %8s %8s %9s %11s %6s  %s\n",
-           "BSSID", "SSID", "Role", "MHz", "dBm", "Data/s", "Mgmt/s",
-           "Up KiB/s", "Down KiB/s", "Recent", "Activity");
-    if (snapshot.networks.empty())
-        printf("Waiting for network frames...\n");
-    for (const auto &network : snapshot.networks) {
-        const auto frequency = network.frequencyMhz
-            ? std::to_string(*network.frequencyMhz) : "-";
-        const auto signal = network.signalDbm
-            ? std::to_string(static_cast<int>(*network.signalDbm)) : "-";
-        std::string activity;
-        if (network.stale) {
-            activity = "stale";
-        } else if (!network.lastDataSeen ||
-                   secondsSince(now, *network.lastDataSeen) >= 10.0) {
-            activity = "no recent data";
-        } else {
-            activity = "data " + std::to_string(static_cast<unsigned>(
-                secondsSince(now, *network.lastDataSeen))) + "s ago";
-        }
-        printf("%-17s  %-24s %-7s %5s %4s %8.1f %8.1f %9.2f %11.2f %6zu  %s\n",
-               macText(network.bssid).c_str(), ssidText(network.ssid).c_str(),
-               roleName(network.role), frequency.c_str(), signal.c_str(),
-               network.activity.dataFramesPerSecond,
-               network.activity.managementFramesPerSecond,
-               network.activity.uplinkBytesPerSecond / 1024.0,
-               network.activity.downlinkBytesPerSecond / 1024.0,
-               network.activity.recentStations, activity.c_str());
-    }
-
-    printf("\nObserved station links (evidence does not establish current association):\n");
-    printf("%-17s  %-17s  %-16s %10s %12s %12s %7s %9s  %s\n",
-           "Station", "BSSID", "Evidence", "Data frames", "Up KiB total",
-           "Down KiB total", "Retries", "Last seen", "State");
-    if (snapshot.links.empty())
-        printf("No station links observed.\n");
-    std::set<MacAddress> linkedStations;
-    for (const auto &link : snapshot.links) {
-        linkedStations.insert(link.station);
-        printf("%-17s  %-17s  %-16s %10llu %12.2f %12.2f %7llu %8.0fs  %s\n",
-               macText(link.station).c_str(), macText(link.bssid).c_str(),
-               evidenceName(link.evidence),
-               static_cast<unsigned long long>(link.totals.dataFrames),
-               link.totals.uplinkBytes / 1024.0,
-               link.totals.downlinkBytes / 1024.0,
-               static_cast<unsigned long long>(link.totals.retries),
-               secondsSince(now, link.lastSeen), link.stale ? "stale" : "recent");
-    }
-    bool printedUnlinkedHeader = false;
-    for (const auto &station : snapshot.stations) {
-        if (linkedStations.count(station.mac))
-            continue;
-        if (!printedUnlinkedHeader) {
-            printf("\nStations without an observed network link:\n");
-            printedUnlinkedHeader = true;
-        }
-        printf("  %s  %llu data frames, %llu management frames, last seen %.0fs ago%s\n",
-               macText(station.mac).c_str(),
-               static_cast<unsigned long long>(station.totals.dataFrames),
-               static_cast<unsigned long long>(station.totals.managementFrames),
-               secondsSince(now, station.lastSeen), station.stale ? " (stale)" : "");
-    }
-    printf("\nUnassigned: %llu control frames, %llu data frames. "
-           "Rates include captured 802.11 headers and reflect the monitored channel.\n",
-           static_cast<unsigned long long>(snapshot.unassignedControlFrames),
-           static_cast<unsigned long long>(snapshot.unassignedDataFrames));
-    printf("Ctrl+C to stop.\n\n");
+    const auto text = renderStatisticsScreen(snapshot, now, ifname, captureStatus, hopping, options);
+    std::fwrite(text.data(), 1, text.size(), stdout);
     std::fflush(stdout);
 }
 
 static void usage(const char *program)
 {
-    fprintf(stderr, "usage: %s <interface> [channel] [--frames]\n"
+    fprintf(stderr, "usage: %s <interface> [channel] [--frames] [--dwell-ms <milliseconds>]\n"
                     "  Live network map refreshes every second.\n"
-                    "  --frames prints individual captured frames instead.\n", program);
+                    "  Without a channel, hop across all enabled frequencies supported by the adapter.\n"
+                    "  A channel argument selects fixed-channel capture.\n"
+                    "  --dwell-ms sets each channel visit (50-60000 ms, default 250); hopping only.\n"
+                    "  --frames adds recent captured frame details below the statistics.\n"
+                    "  Terminal keys: n/p pages, r latest, q quit.\n", program);
 }
 
 int main(int argc, char **argv)
@@ -267,10 +293,25 @@ int main(int argc, char **argv)
     int channel = 0;
     bool printFrames = false;
     bool hasChannel = false;
+    int dwellMilliseconds = 250;
+    bool hasDwell = false;
     for (int i = 2; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--frames" && !printFrames) {
             printFrames = true;
+            continue;
+        }
+        if (argument == "--dwell-ms" && !hasDwell && i + 1 < argc) {
+            const std::string value = argv[++i];
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
+                                                 dwellMilliseconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+                dwellMilliseconds < 50 || dwellMilliseconds > 60000) {
+                fprintf(stderr, "invalid channel dwell: %s\n", value.c_str());
+                usage(argv[0]);
+                return 1;
+            }
+            hasDwell = true;
             continue;
         }
         int parsedChannel = 0;
@@ -285,6 +326,10 @@ int main(int argc, char **argv)
         }
         channel = parsedChannel;
         hasChannel = true;
+    }
+    if (hasChannel && hasDwell) {
+        fprintf(stderr, "--dwell-ms applies only to automatic channel hopping\n");
+        return 1;
     }
 
     if (geteuid() != 0) {
@@ -302,13 +347,23 @@ int main(int argc, char **argv)
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
+    std::optional<ChannelHopper> hopper;
+    if (!hasChannel) {
+        auto channels = discoverChannels(ifname);
+        if (!channels)
+            return 1;
+        hopper.emplace(std::move(*channels), std::chrono::milliseconds(dwellMilliseconds));
+    }
+    if (!isRunning)
+        return 0;
+
     if (!setMonitor(ifname, channel)) {
         fprintf(stderr, "failed to enable monitor mode on %s\n", ifname.c_str());
         restoreManaged(ifname);
         return 1;
     }
 
-    int sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    int sock = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_ALL));
     if (sock < 0) {
         perror("socket");
         restoreManaged(ifname);
@@ -327,25 +382,76 @@ int main(int argc, char **argv)
     }
 
 
-    const bool terminal = isatty(STDOUT_FILENO) != 0;
-    if (printFrames)
-        printf("listening on %s (monitor mode), Ctrl+C to stop\n", ifname.c_str());
+    const auto captureStatus = [&]() {
+        if (!hopper)
+            return std::string("fixed channel ") + std::to_string(channel);
+        std::string status = "hopping " + std::to_string(hopper->channelCount()) +
+            " frequencies, " + std::to_string(dwellMilliseconds) + " ms/visit";
+        if (const auto current = hopper->current())
+            status += ", current channel " + std::to_string(current->number) +
+                " / " + std::to_string(current->frequencyMhz) + " MHz";
+        if (!hopper->rejectedFrequencies().empty())
+            status += ", " + std::to_string(hopper->rejectedFrequencies().size()) + " rejected";
+        return status;
+    };
+    bool tuned = false;
+    const auto tune = [&](uint16_t frequency) {
+        if (!isRunning)
+            return false;
+        if (runCommand({"iw", "dev", ifname, "set", "freq", std::to_string(frequency)})) {
+            tuned = true;
+            return true;
+        }
+        fprintf(stderr, "skipping %u MHz: adapter rejected tuning\n", static_cast<unsigned>(frequency));
+        return false;
+    };
 
     NetworkMapModule networkMap;
+    TerminalInput terminalInput;
+    bool inputOpen = terminalInput.active();
+    size_t page = 0;
+    std::deque<std::string> recentFrames;
     auto nextRefresh = NetworkMapModule::Clock::now();
     std::vector<uint8_t> buf(65536);
     int result = 0;
-    while (isRunning) {
+    if (hopper) {
+        if (!hopper->start(NetworkMapModule::Clock::now(), tune)) {
+            fprintf(stderr, "no supported frequency could be selected\n");
+            result = isRunning ? 1 : 0;
+        } else {
+            hopper->restartDwell(NetworkMapModule::Clock::now());
+        }
+    }
+    while (isRunning && result == 0) {
+        if (hopper) {
+            tuned = false;
+            if (!hopper->tick(NetworkMapModule::Clock::now(), tune)) {
+                if (isRunning) {
+                    fprintf(stderr, "no usable frequencies remain\n");
+                    result = 1;
+                }
+                break;
+            }
+            if (tuned)
+                hopper->restartDwell(NetworkMapModule::Clock::now());
+        }
         const auto now = NetworkMapModule::Clock::now();
         if (now >= nextRefresh) {
             networkMap.tick(now);
-            if (!printFrames)
-                printNetworkMap(networkMap.snapshot(), now, ifname, channel, terminal);
+            printNetworkMap(networkMap.snapshot(), now, ifname, captureStatus(),
+                            hopper.has_value(), screenOptions(page, recentFrames));
             nextRefresh = now + std::chrono::seconds(1);
         }
 
-        pollfd descriptor{sock, POLLIN, 0};
-        const int ready = poll(&descriptor, 1, 250);
+        pollfd descriptors[2]{{sock, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+        const auto beforePoll = NetworkMapModule::Clock::now();
+        auto timeout = std::min(std::chrono::milliseconds(250),
+            std::max(std::chrono::milliseconds::zero(),
+                     std::chrono::ceil<std::chrono::milliseconds>(nextRefresh - beforePoll)));
+        if (hopper)
+            timeout = std::min(timeout, hopper->timeUntilHop(beforePoll));
+        const int ready = poll(descriptors, inputOpen ? 2 : 1,
+                               static_cast<int>(timeout.count()));
         if (ready < 0) {
             if (errno == EINTR)
                 continue;
@@ -353,12 +459,34 @@ int main(int argc, char **argv)
             result = 1;
             break;
         }
-        if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (inputOpen && (descriptors[1].revents & POLLIN)) {
+            char keys[32];
+            const ssize_t count = read(STDIN_FILENO, keys, sizeof(keys));
+            for (ssize_t index = 0; index < count; ++index) {
+                switch (keys[index]) {
+                case 'n':
+                    page = page == std::numeric_limits<size_t>::max() ? 0 : page + 1;
+                    break;
+                case 'p':
+                    page = page ? page - 1 : 0;
+                    break;
+                case 'r': page = 0; break;
+                case 'q': isRunning = 0; break;
+                default: continue;
+                }
+                nextRefresh = NetworkMapModule::Clock::now();
+            }
+        }
+        if (descriptors[1].revents & (POLLERR | POLLHUP | POLLNVAL))
+            inputOpen = false;
+        if (!isRunning)
+            break;
+        if (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             fprintf(stderr, "capture socket closed or reported an error\n");
             result = 1;
             break;
         }
-        if (!(descriptor.revents & POLLIN))
+        if (!(descriptors[0].revents & POLLIN))
             continue;
         const ssize_t n = recv(sock, buf.data(), buf.size(), MSG_DONTWAIT);
         if (n < 0) {
@@ -369,10 +497,13 @@ int main(int argc, char **argv)
             break;
         }
         Frame frame;
-        if (parseFrame(buf.data(), static_cast<size_t>(n), frame)) {
-            networkMap.observe(frame, NetworkMapModule::Clock::now());
-            if (printFrames)
-                printFrame(frame);
+        if (networkMap.observeCapture(buf.data(), static_cast<size_t>(n),
+                                      NetworkMapModule::Clock::now(), &frame)) {
+            if (printFrames) {
+                recentFrames.push_back(frameText(frame));
+                while (recentFrames.size() > 2)
+                    recentFrames.pop_front();
+            }
         }
     }
 

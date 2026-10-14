@@ -28,16 +28,21 @@ struct MacLayout {
 };
 
 // Determines the MAC header boundary before removing capture padding.
-bool macLayout(const uint8_t* bytes, size_t length, MacLayout& layout)
+FrameParseError macLayout(const uint8_t* bytes, size_t length, MacLayout& layout,
+                          bool headerOnly = false)
 {
-    if (!bytes || length < 2 || (bytes[0] & 0x03) != 0)
-        return false;
+    if (!bytes || length < 2)
+        return FrameParseError::TruncatedMacFrame;
+    if ((bytes[0] & 0x03) != 0)
+        return FrameParseError::UnsupportedMacLayout;
 
     const uint8_t type = (bytes[0] >> 2) & 0x03;
     const uint8_t subtype = bytes[0] >> 4;
     if (type == static_cast<uint8_t>(FrameType::Management)) {
-        if (length < 24 || (bytes[1] & 0x03) != 0)
-            return false;
+        if ((bytes[1] & 0x03) != 0)
+            return FrameParseError::MalformedMacFrame;
+        if (length < 24)
+            return FrameParseError::TruncatedMacFrame;
         layout.headerLength = 24 + ((bytes[1] & 0x80) ? 4 : 0);
         layout.hasTransmitter = true;
         switch (subtype) {
@@ -53,7 +58,7 @@ bool macLayout(const uint8_t* bytes, size_t length, MacLayout& layout)
         case 10: case 12: layout.minimumBody = 2; break;
         case 11: layout.minimumBody = 6; break;
         case 13: case 14: layout.minimumBody = 2; break;
-        default: return false;
+        default: return FrameParseError::UnsupportedMacLayout;
         }
 
         // Later fragments and encrypted bodies cannot be interpreted as the
@@ -66,7 +71,7 @@ bool macLayout(const uint8_t* bytes, size_t length, MacLayout& layout)
             layout.informationElements = false;
     } else if (type == static_cast<uint8_t>(FrameType::Data)) {
         if (subtype == static_cast<uint8_t>(DataSubtype::Reserved13))
-            return false;
+            return FrameParseError::UnsupportedMacLayout;
         const bool fourAddresses = (bytes[1] & 0x03) == 0x03;
         const bool qos = (subtype & 0x08) != 0;
         layout.headerLength = 24 + (fourAddresses ? 6 : 0) + (qos ? 2 : 0);
@@ -77,28 +82,30 @@ bool macLayout(const uint8_t* bytes, size_t length, MacLayout& layout)
         layout.minimumBody = (subtype & 0x04) ? 0 : 1;
     } else if (type == static_cast<uint8_t>(FrameType::Control)) {
         if (length < 10)
-            return false;
+            return FrameParseError::TruncatedMacFrame;
         switch (subtype) {
         case 8: case 9: {
+            layout.headerLength = 16;
+            layout.hasTransmitter = true;
+            if (headerOnly)
+                break;
             // Legacy/basic, compressed and multi-TID block acknowledgments.
             // Newer control variants need their own layouts and are rejected.
             if (length < 18)
-                return false;
+                return FrameParseError::TruncatedMacFrame;
             const uint16_t control = readLe16(bytes + 16);
             if (control & 0x0ff8)
-                return false;
+                return FrameParseError::UnsupportedMacLayout;
             const bool multiTid = (control & 0x0002) != 0;
             const bool compressed = (control & 0x0004) != 0;
             if (multiTid && !compressed)
-                return false;
+                return FrameParseError::MalformedMacFrame;
             const size_t tidCount = ((control >> 12) & 0x0f) + 1;
-            layout.headerLength = 16;
             if (subtype == 8)
                 layout.minimumBody = multiTid ? 2 + tidCount * 4 : 4;
             else
                 layout.minimumBody = multiTid ? 2 + tidCount * 12
                                               : 4 + (compressed ? 8 : 128);
-            layout.hasTransmitter = true;
             break;
         }
         case 10: case 11:
@@ -115,13 +122,14 @@ bool macLayout(const uint8_t* bytes, size_t length, MacLayout& layout)
         default:
             // Control extensions/wrappers and newer control formats do not
             // share a reliably interpretable ordinary RA/TA layout.
-            return false;
+            return FrameParseError::UnsupportedMacLayout;
         }
     } else {
         // DMG/S1G extension formats and protocol-version-1 layouts differ.
-        return false;
+        return FrameParseError::UnsupportedMacLayout;
     }
-    return length >= layout.headerLength;
+    return length >= layout.headerLength ? FrameParseError::None
+                                         : FrameParseError::TruncatedMacFrame;
 }
 
 bool validInformationElements(const uint8_t* bytes, size_t length)
@@ -142,16 +150,19 @@ bool validInformationElements(const uint8_t* bytes, size_t length)
     return true;
 }
 
-bool populateMacFrame(const uint8_t* bytes, size_t length, Frame& result)
+FrameParseError populateMacFrame(const uint8_t* bytes, size_t length, Frame& result,
+                                bool headerOnly = false)
 {
     MacLayout layout;
-    if (!macLayout(bytes, length, layout) ||
-        length - layout.headerLength < layout.minimumBody)
-        return false;
-    if (layout.informationElements &&
+    const FrameParseError layoutError = macLayout(bytes, length, layout, headerOnly);
+    if (layoutError != FrameParseError::None)
+        return layoutError;
+    if (!headerOnly && length - layout.headerLength < layout.minimumBody)
+        return FrameParseError::TruncatedMacFrame;
+    if (!headerOnly && layout.informationElements &&
         !validInformationElements(bytes + layout.headerLength + layout.minimumBody,
                                   length - layout.headerLength - layout.minimumBody))
-        return false;
+        return FrameParseError::MalformedInformationElements;
     result.type = (bytes[0] >> 2) & 0x03;
     result.subtype = bytes[0] >> 4;
     std::copy_n(bytes + 4, result.receiver.size(), result.receiver.begin());
@@ -159,28 +170,65 @@ bool populateMacFrame(const uint8_t* bytes, size_t length, Frame& result)
     if (result.hasTransmitter)
         std::copy_n(bytes + 10, result.transmitter.size(), result.transmitter.begin());
     result.bytes.assign(bytes, bytes + length);
-    return true;
+    result.headerOnly = headerOnly;
+    return FrameParseError::None;
 }
 
 } // namespace
 
-bool parseMacFrame(const uint8_t* buffer, size_t length, Frame& frame)
+const char* frameParseErrorName(FrameParseError error)
+{
+    switch (error) {
+    case FrameParseError::None: return "none";
+    case FrameParseError::InvalidRadiotap: return "invalid radiotap";
+    case FrameParseError::BadFcs: return "bad FCS";
+    case FrameParseError::UnsupportedMacLayout: return "unsupported MAC layout";
+    case FrameParseError::TruncatedMacFrame: return "truncated MAC frame";
+    case FrameParseError::MalformedMacFrame: return "malformed MAC frame";
+    case FrameParseError::MalformedInformationElements: return "malformed information elements";
+    }
+    return "unknown parse error";
+}
+
+bool parseMacFrame(const uint8_t* buffer, size_t length, Frame& frame,
+                   FrameParseError* error)
 {
     Frame result;
-    if (!populateMacFrame(buffer, length, result))
+    const FrameParseError parseError = populateMacFrame(buffer, length, result);
+    if (error)
+        *error = parseError;
+    if (parseError != FrameParseError::None)
         return false;
     result.capturedBytes = length;
     frame = std::move(result);
     return true;
 }
 
-bool parseFrame(const uint8_t* buffer, size_t length, Frame& frame)
+namespace {
+
+struct CapturePayload {
+    const uint8_t* mac = nullptr;
+    size_t length = 0;
+    size_t capturedLength = 0;
+    uint8_t flags = 0;
+};
+
+// Shared capture-envelope validation keeps strict parsing, header recovery,
+// and classification consistent about radiotap bounds and indicated FCS.
+bool decodeCapture(const uint8_t* buffer, size_t length, Frame& metadata,
+                   CapturePayload& payload, FrameParseError* error,
+                   bool requireGoodFcs)
 {
-    if (!buffer || length < 8 || buffer[0] != 0)
+    const auto fail = [error](FrameParseError reason) {
+        if (error)
+            *error = reason;
         return false;
+    };
+    if (!buffer || length < 8 || buffer[0] != 0)
+        return fail(FrameParseError::InvalidRadiotap);
     const size_t radiotapLength = readLe16(buffer + 2);
     if (radiotapLength < 8 || radiotapLength > length)
-        return false;
+        return fail(FrameParseError::InvalidRadiotap);
 
     // All extended presence words precede the arguments. Each read is bounded
     // by radiotapLength, including an unterminated extension chain.
@@ -189,12 +237,11 @@ bool parseFrame(const uint8_t* buffer, size_t length, Frame& frame)
     size_t offset = 8;
     while (present & 0x80000000u) {
         if (radiotapLength - offset < 4)
-            return false;
+            return fail(FrameParseError::InvalidRadiotap);
         present = readLe32(buffer + offset);
         offset += 4;
     }
 
-    Frame result;
     uint8_t flags = 0;
     constexpr std::array<size_t, 6> fieldAlignments{8, 1, 1, 2, 2, 1};
     constexpr std::array<size_t, 6> fieldSizes{8, 1, 1, 4, 2, 1};
@@ -204,51 +251,105 @@ bool parseFrame(const uint8_t* buffer, size_t length, Frame& frame)
         const size_t alignment = fieldAlignments[index];
         offset = (offset + alignment - 1) & ~(alignment - 1);
         if (offset > radiotapLength || fieldSizes[index] > radiotapLength - offset)
-            return false;
+            return fail(FrameParseError::InvalidRadiotap);
         if (index == 1)
             flags = buffer[offset];
         else if (index == 3)
-            result.frequencyMhz = readLe16(buffer + offset);
+            metadata.frequencyMhz = readLe16(buffer + offset);
         else if (index == 5) {
             // Decode signed octets without an implementation-defined unsigned
             // to signed narrowing conversion.
             const int value = buffer[offset];
-            result.signalDbm = static_cast<int8_t>(value < 128 ? value : value - 256);
+            metadata.signalDbm = static_cast<int8_t>(value < 128 ? value : value - 256);
         }
         offset += fieldSizes[index];
     }
-    if (flags & 0x40)
-        return false;
+    if (requireGoodFcs && (flags & 0x40))
+        return fail(FrameParseError::BadFcs);
 
     const uint8_t* mac = buffer + radiotapLength;
     const size_t capturedLength = length - radiotapLength;
     size_t macLength = capturedLength;
     if (flags & 0x10) {
         if (macLength < 4)
-            return false;
+            return fail(FrameParseError::TruncatedMacFrame);
         macLength -= 4;
     }
 
-    MacLayout layout;
-    if (!macLayout(mac, macLength, layout))
+    payload.mac = mac;
+    payload.length = macLength;
+    payload.capturedLength = capturedLength;
+    payload.flags = flags;
+    return true;
+}
+
+bool parseCapture(const uint8_t* buffer, size_t length, Frame& frame,
+                  FrameParseError* error, bool headerOnly)
+{
+    const auto fail = [error](FrameParseError reason) {
+        if (error)
+            *error = reason;
         return false;
+    };
+    Frame result;
+    CapturePayload payload;
+    if (!decodeCapture(buffer, length, result, payload, error, true))
+        return false;
+    const uint8_t* mac = payload.mac;
+    const size_t macLength = payload.length;
+
+    MacLayout layout;
+    const FrameParseError layoutError = macLayout(mac, macLength, layout, headerOnly);
+    if (layoutError != FrameParseError::None)
+        return fail(layoutError);
     // DATAPAD applies only to the MAC data header boundary, not arbitrary
     // management bodies or the control layout.
-    const bool paddedData = (flags & 0x20) &&
+    const bool paddedData = (payload.flags & 0x20) &&
                             ((mac[0] >> 2) & 0x03) == static_cast<uint8_t>(FrameType::Data);
     const size_t padding = paddedData ? ((4 - layout.headerLength % 4) % 4) : 0;
     if (padding > macLength - layout.headerLength)
-        return false;
+        return fail(FrameParseError::TruncatedMacFrame);
+    FrameParseError parseError = FrameParseError::None;
     if (padding) {
         std::vector<uint8_t> normalized(mac, mac + layout.headerLength);
         normalized.insert(normalized.end(), mac + layout.headerLength + padding,
                           mac + macLength);
-        if (!populateMacFrame(normalized.data(), normalized.size(), result))
-            return false;
-    } else if (!populateMacFrame(mac, macLength, result)) {
-        return false;
+        parseError = populateMacFrame(normalized.data(), normalized.size(), result, headerOnly);
+    } else {
+        parseError = populateMacFrame(mac, macLength, result, headerOnly);
     }
-    result.capturedBytes = capturedLength;
+    if (parseError != FrameParseError::None)
+        return fail(parseError);
+    result.capturedBytes = payload.capturedLength;
     frame = std::move(result);
+    if (error)
+        *error = FrameParseError::None;
+    return true;
+}
+
+} // namespace
+
+bool parseFrame(const uint8_t* buffer, size_t length, Frame& frame,
+                FrameParseError* error)
+{
+    return parseCapture(buffer, length, frame, error, false);
+}
+
+bool parseCaptureHeader(const uint8_t* buffer, size_t length, Frame& frame,
+                        FrameParseError* error)
+{
+    return parseCapture(buffer, length, frame, error, true);
+}
+
+bool captureFrameControl(const uint8_t* buffer, size_t length,
+                         uint8_t& type, uint8_t& subtype)
+{
+    Frame metadata;
+    CapturePayload payload;
+    if (!decodeCapture(buffer, length, metadata, payload, nullptr, false) ||
+        payload.length < 2 || (payload.mac[0] & 0x03) != 0)
+        return false;
+    type = (payload.mac[0] >> 2) & 0x03;
+    subtype = payload.mac[0] >> 4;
     return true;
 }

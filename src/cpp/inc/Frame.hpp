@@ -307,4 +307,6 @@ struct Frame {
     std::optional<int8_t> signalDbm;
     // Original captured MAC bytes, including radiotap-indicated FCS/padding.
     size_t capturedBytes = 0;
+    // Only the known MAC header was decoded; body fields must not be consumed.
+    bool headerOnly = false;
 };
