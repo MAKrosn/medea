@@ -58,10 +58,33 @@ const char* roleName(NetworkRole role)
     }
 }
 
-std::string addressText(const std::optional<MacAddress>& address)
-{
-    return address ? macText(*address) : "-";
-}
+struct AddressLabels {
+    std::map<MacAddress, std::string> ids;
+    int width = 21;
+
+    explicit AddressLabels(const NetworkSnapshot& snapshot)
+    {
+        for (const auto& network : snapshot.networks)
+            if (!network.id.empty())
+                ids.emplace(network.bssid, network.id);
+        for (const auto& station : snapshot.stations)
+            if (!station.id.empty())
+                ids.emplace(station.mac, station.id);
+        for (const auto& [mac, id] : ids)
+            width = std::max(width, static_cast<int>(20 + id.size()));
+    }
+
+    std::string text(const MacAddress& mac) const
+    {
+        const auto found = ids.find(mac);
+        return macText(mac) + (found == ids.end() ? "" : " [" + found->second + "]");
+    }
+
+    std::string text(const std::optional<MacAddress>& mac) const
+    {
+        return mac ? text(*mac) : "-";
+    }
+};
 
 const char* evidenceName(LinkEvidence evidence)
 {
@@ -104,12 +127,12 @@ void groupTrafficColumns(std::ostream& out, const BroadcastStats& stats)
         << std::setw(10) << stats.multicastBytes / 1024.0;
 }
 
-void deviceRow(std::ostream& out, const MacAddress& mac, const char* role,
+void deviceRow(std::ostream& out, const std::string& address, int addressWidth, const char* role,
                const std::string& networks, const char* state, const char* evidence,
                std::optional<int8_t> signal, const TrafficCounters& totals,
                NetworkTimePoint lastSeen, bool stale, NetworkTimePoint now)
 {
-    out << std::left << std::setw(17) << macText(mac) << "  "
+    out << std::left << std::setw(addressWidth) << address << "  "
         << std::setw(7) << role << ' ' << std::setw(44) << networks << ' '
         << std::setw(15) << state << ' ' << std::setw(16) << evidence << ' '
         << std::right << std::setw(4) << signalText(signal) << ' '
@@ -193,6 +216,7 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
                              const std::string& ifname,
                              const std::string& captureStatus, bool hopping)
 {
+    const AddressLabels addresses(snapshot);
     std::ostringstream out;
     out << "Network map on " << ifname << " (monitor mode, " << captureStatus << ") | "
         << snapshot.networks.size() << " networks, " << snapshot.stations.size()
@@ -222,7 +246,7 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
     }
 
     out << "\nNetworks:\n"
-        << std::left << std::setw(17) << "BSSID" << "  " << std::setw(24) << "SSID"
+        << std::left << std::setw(addresses.width) << "BSSID [ID]" << "  " << std::setw(24) << "SSID"
         << ' ' << std::setw(7) << "Role" << ' ' << std::right << std::setw(5) << "MHz"
         << ' ' << std::setw(4) << "dBm" << ' ' << std::setw(8) << "Data/s"
         << ' ' << std::setw(8) << "Mgmt/s" << ' ' << std::setw(9) << "Up KiB/s"
@@ -243,7 +267,7 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
             activity = "data " + std::to_string(static_cast<unsigned>(
                 secondsSince(now, *network.lastDataSeen))) + "s ago";
         }
-        out << std::left << std::setw(17) << macText(network.bssid) << "  "
+        out << std::left << std::setw(addresses.width) << addresses.text(network.bssid) << "  "
             << std::setw(24) << ssidText(network.ssid) << ' '
             << std::setw(7) << roleName(network.role) << ' '
             << std::right << std::setw(5) << frequency << ' '
@@ -263,7 +287,7 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
     const bool hasUnassignedGroup = unassignedGroup.broadcastFrames != 0 ||
                                     unassignedGroup.multicastFrames != 0;
     if (hasUnassignedGroup) {
-        out << std::left << std::setw(17) << "<unassigned>" << "  "
+        out << std::left << std::setw(addresses.width) << "<unassigned>" << "  "
             << std::setw(24) << "<unknown>" << ' ' << std::setw(7) << "-" << ' '
             << std::right << std::setw(5) << "-" << ' ' << std::setw(4) << "-" << ' '
             << std::setw(8) << "-" << ' ' << std::setw(8) << "-" << ' '
@@ -277,7 +301,7 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
 
     out << "\nDevices:\n"
         << "One row per MAC across all networks, including APs and unassigned endpoints; current association is unverified.\n"
-        << std::left << std::setw(17) << "Device MAC" << "  "
+        << std::left << std::setw(addresses.width) << "Device MAC [ID]" << "  "
         << std::setw(7) << "Role" << ' ' << std::setw(44) << "Observed BSSID (SSID)" << ' '
         << std::setw(15) << "Connection" << ' ' << std::setw(16) << "Latest evidence" << ' '
         << std::right << std::setw(4) << "dBm" << ' '
@@ -307,12 +331,13 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
             if (!networkSummary.empty())
                 networkSummary += ", ";
             const auto network = networks.find(bssid);
-            networkSummary += macText(bssid) + " (" +
+            networkSummary += addresses.text(bssid) + " (" +
                 (network == networks.end() ? "<unknown>" : ssidText(network->second->ssid)) + ")";
         }
         if (networkSummary.empty())
             networkSummary = "-";
-        deviceRow(out, station.mac, knownAccessPoints.count(station.mac) ? "AP" : "device",
+        deviceRow(out, addresses.text(station.mac), addresses.width,
+                  knownAccessPoints.count(station.mac) ? "AP" : "device",
                   networkSummary,
                   latestLink ? connectionStateName(latestLink->state) : "unassigned",
                   latestLink ? evidenceName(latestLink->evidence) : "-",
@@ -325,16 +350,16 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
     out << "\nCommunications:\n"
         << "One row per unordered MAC pair across all networks and frame types. Up: A -> B; Down: B -> A.\n"
         << "Broadcast/multicast frames appear only in Networks statistics; unavailable fields are '-'.\n"
-        << std::left << std::setw(17) << "Endpoint A" << "  "
-        << std::setw(17) << "Endpoint B" << "  "
-        << std::setw(17) << "BSSID" << "  " << std::setw(24) << "Network" << ' '
+        << std::left << std::setw(addresses.width) << "Endpoint A [ID]" << "  "
+        << std::setw(addresses.width) << "Endpoint B [ID]" << "  "
+        << std::setw(addresses.width) << "BSSID [ID]" << "  " << std::setw(24) << "Network" << ' '
         << std::right << std::setw(5) << "MHz" << ' '
         << std::setw(12) << "Up frames" << ' ' << std::setw(12) << "Down frames" << ' '
         << std::setw(12) << "Up KiB" << ' ' << std::setw(12) << "Down KiB" << ' '
         << std::setw(9) << "Last seen" << '\n';
     for (const auto& communication : snapshot.communications) {
         auto networkName = std::string("<unknown>");
-        auto bssid = addressText(communication.bssid);
+        auto bssid = addresses.text(communication.bssid);
         if (communication.observedBssids.size() > 1) {
             networkName = "<multiple>";
             bssid = "<multiple>";
@@ -344,9 +369,9 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
             if (network != networks.end())
                 networkName = ssidText(network->second->ssid);
         }
-        out << std::left << std::setw(17) << addressText(communication.endpointA) << "  "
-            << std::setw(17) << addressText(communication.endpointB) << "  "
-            << std::setw(17) << bssid << "  "
+        out << std::left << std::setw(addresses.width) << addresses.text(communication.endpointA) << "  "
+            << std::setw(addresses.width) << addresses.text(communication.endpointB) << "  "
+            << std::setw(addresses.width) << bssid << "  "
             << std::setw(24) << networkName << ' '
             << std::right << std::setw(5)
             << (communication.frequencyMhz ? std::to_string(*communication.frequencyMhz) : "-") << ' '
@@ -460,12 +485,13 @@ void appendTable(std::vector<std::string>& lines, const CompactTable& table, siz
     lines.insert(lines.end(), table.rows.begin() + begin, table.rows.begin() + end);
 }
 
-std::string compactNetworkRow(const std::string& bssid, const std::string& ssid,
+std::string compactNetworkRow(const std::string& bssid, int addressWidth,
+                              const std::string& ssid, int ssidWidth,
                               const ActivityStats& activity, const BroadcastStats& group)
 {
     std::ostringstream out;
-    out << std::left << std::setw(17) << bssid << ' '
-        << std::setw(12) << boundedText(ssid, 12) << ' '
+    out << std::left << std::setw(addressWidth) << bssid << ' '
+        << std::setw(ssidWidth) << boundedText(ssid, ssidWidth) << ' '
         << std::right << std::fixed << std::setprecision(1)
         << std::setw(6) << activity.dataFramesPerSecond << ' '
         << std::setw(7) << activity.uplinkBytesPerSecond / 1024.0 << ' '
@@ -481,6 +507,16 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
                                           const std::string& captureStatus, bool hopping,
                                           const StatisticsScreenOptions& options)
 {
+    const AddressLabels addresses(snapshot);
+    const int availableWidth = static_cast<int>(options.columns - 1);
+    const int ssidWidth = std::clamp(availableWidth - addresses.width - 40, 4, 12);
+    const bool showLatestBssid = 2 * addresses.width + 29 <= availableWidth;
+    const int deviceTrafficWidth = showLatestBssid
+        ? std::clamp((availableWidth - 2 * addresses.width - 17) / 2, 6, 9) : 9;
+    const bool showCommunicationBytes = 2 * addresses.width + 31 <= availableWidth;
+    const int communicationFrameWidth = std::clamp(
+        (availableWidth - 2 * addresses.width - (showCommunicationBytes ? 17 : 3)) / 2,
+        7, 12);
     CompactTable networkTable{"Networks", {}, {}, "Waiting for network frames.", 1};
     CompactTable deviceTable{"Devices", {}, {},
         noUnicastExplanation(snapshot, "No unicast device addresses observed."), 1};
@@ -488,8 +524,8 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
         noUnicastExplanation(snapshot, "No unicast communications yet."), 1};
     {
         std::ostringstream header;
-        header << std::left << std::setw(17) << "BSSID" << ' '
-               << std::setw(12) << "SSID" << ' ' << std::right
+        header << std::left << std::setw(addresses.width) << "BSSID [ID]" << ' '
+               << std::setw(ssidWidth) << "SSID" << ' ' << std::right
                << std::setw(6) << "Data/s" << ' ' << std::setw(7) << "UpKiB/s" << ' '
                << std::setw(9) << "DownKiB/s" << ' ' << std::setw(6) << "Bcast" << ' '
                << std::setw(6) << "Mcast";
@@ -501,18 +537,22 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
         knownNetworks.insert(network->bssid);
         if (network->role == NetworkRole::AccessPoint)
             accessPoints.insert(network->bssid);
-        networkTable.rows.push_back(compactNetworkRow(macText(network->bssid),
-            ssidText(network->ssid), network->activity, network->groupTraffic));
+        networkTable.rows.push_back(compactNetworkRow(addresses.text(network->bssid),
+            addresses.width, ssidText(network->ssid), ssidWidth,
+            network->activity, network->groupTraffic));
     }
     if (snapshot.unassignedGroupTraffic.broadcastFrames ||
         snapshot.unassignedGroupTraffic.multicastFrames)
-        networkTable.rows.push_back(compactNetworkRow("<unassigned>", "<unknown>", {},
-                                                      snapshot.unassignedGroupTraffic));
+        networkTable.rows.push_back(compactNetworkRow("<unassigned>", addresses.width,
+            "<unknown>", ssidWidth, {}, snapshot.unassignedGroupTraffic));
     {
         std::ostringstream header;
-        header << std::left << std::setw(17) << "Device MAC" << ' '
-               << std::setw(6) << "Role" << ' ' << std::setw(17) << "Latest BSSID" << ' '
-               << std::right << std::setw(9) << "Tx KiB" << ' ' << std::setw(9) << "Rx KiB"
+        header << std::left << std::setw(addresses.width) << "Device MAC [ID]" << ' '
+               << std::setw(6) << "Role" << ' ';
+        if (showLatestBssid)
+            header << std::setw(addresses.width) << "Latest BSSID [ID]" << ' ';
+        header << std::right << std::setw(deviceTrafficWidth) << "Tx KiB" << ' '
+               << std::setw(deviceTrafficWidth) << "Rx KiB"
                << ' ' << std::setw(6) << "Last s";
         deviceTable.header = header.str();
     }
@@ -526,36 +566,42 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
         std::string bssid = "-";
         const auto link = latestLinks.find(device->mac);
         if (link != latestLinks.end())
-            bssid = macText(link->second->bssid);
+            bssid = addresses.text(link->second->bssid);
         else if (knownNetworks.count(device->mac))
-            bssid = macText(device->mac);
+            bssid = addresses.text(device->mac);
         std::ostringstream row;
-        row << std::left << std::setw(17) << macText(device->mac) << ' '
-            << std::setw(6) << (accessPoints.count(device->mac) ? "AP" : "device") << ' '
-            << std::setw(17) << bssid << ' ' << std::right
-            << std::fixed << std::setprecision(2)
-            << std::setw(9) << device->totals.uplinkBytes / 1024.0 << ' '
-            << std::setw(9) << device->totals.downlinkBytes / 1024.0 << ' '
+        row << std::left << std::setw(addresses.width) << addresses.text(device->mac) << ' '
+            << std::setw(6) << (accessPoints.count(device->mac) ? "AP" : "device") << ' ';
+        if (showLatestBssid)
+            row << std::setw(addresses.width) << bssid << ' ';
+        row << std::right << std::fixed << std::setprecision(2)
+            << std::setw(deviceTrafficWidth) << device->totals.uplinkBytes / 1024.0 << ' '
+            << std::setw(deviceTrafficWidth) << device->totals.downlinkBytes / 1024.0 << ' '
             << std::setprecision(0) << std::setw(6) << secondsSince(now, device->lastSeen);
         deviceTable.rows.push_back(row.str());
     }
     {
         std::ostringstream header;
-        header << std::left << std::setw(17) << "Endpoint A" << ' '
-               << std::setw(17) << "Endpoint B" << ' ' << std::right
-               << std::setw(12) << "Up frames" << ' ' << std::setw(12) << "Down frames" << ' '
-               << std::setw(6) << "Up KiB" << ' ' << std::setw(6) << "Dn KiB";
+        header << std::left << std::setw(addresses.width) << "Endpoint A [ID]" << ' '
+               << std::setw(addresses.width) << "Endpoint B [ID]" << ' ' << std::right
+               << std::setw(communicationFrameWidth)
+               << (communicationFrameWidth >= 9 ? "Up frames" : "Up fr") << ' '
+               << std::setw(communicationFrameWidth)
+               << (communicationFrameWidth >= 11 ? "Down frames" : "Down fr");
+        if (showCommunicationBytes)
+            header << ' ' << std::setw(6) << "Up KiB" << ' ' << std::setw(6) << "Dn KiB";
         communicationTable.header = header.str();
     }
     for (const auto* communication : latestFirst(snapshot.communications)) {
         std::ostringstream row;
-        row << std::left << std::setw(17) << addressText(communication->endpointA) << ' '
-            << std::setw(17) << addressText(communication->endpointB) << ' ' << std::right
-            << std::setw(12) << communication->uplinkFrames << ' '
-            << std::setw(12) << communication->downlinkFrames << ' '
-            << std::fixed << std::setprecision(2)
-            << std::setw(6) << communication->uplinkBytes / 1024.0 << ' '
-            << std::setw(6) << communication->downlinkBytes / 1024.0;
+        row << std::left << std::setw(addresses.width) << addresses.text(communication->endpointA) << ' '
+            << std::setw(addresses.width) << addresses.text(communication->endpointB) << ' ' << std::right
+            << std::setw(communicationFrameWidth) << communication->uplinkFrames << ' '
+            << std::setw(communicationFrameWidth) << communication->downlinkFrames;
+        if (showCommunicationBytes)
+            row << ' ' << std::fixed << std::setprecision(2)
+                << std::setw(6) << communication->uplinkBytes / 1024.0 << ' '
+                << std::setw(6) << communication->downlinkBytes / 1024.0;
         communicationTable.rows.push_back(row.str());
     }
 

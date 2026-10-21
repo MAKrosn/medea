@@ -66,6 +66,7 @@ struct ActivityStats {
 
 struct StationInfo {
     MacAddress mac{};
+    std::string id;
     NetworkTimePoint firstSeen{};
     NetworkTimePoint lastSeen{};
     bool stale = false;
@@ -96,6 +97,7 @@ struct LinkInfo {
 
 struct NetworkInfo {
     MacAddress bssid{};
+    std::string id;
     std::optional<std::string> ssid;
     NetworkRole role = NetworkRole::Unknown;
     std::optional<uint16_t> frequencyMhz;
@@ -184,6 +186,8 @@ public:
     bool observeCapture(const uint8_t* buffer, size_t length, TimePoint now, Frame* parsed = nullptr);
     void tick(TimePoint now);
     NetworkSnapshot snapshot() const;
+    // Look up an observed identity without allocating a new ID.
+    std::optional<std::string> findIdentityId(const MacAddress& mac) const;
 
 private:
     struct Bucket {
@@ -210,6 +214,7 @@ private:
         std::optional<TimePoint> frequencySeen;
     };
 
+    std::string identityId(const MacAddress& mac);
     NetworkState& network(const MacAddress& bssid, TimePoint now);
     StationInfo& station(const MacAddress& mac, TimePoint now);
     LinkInfo& link(const MacAddress& bssid, const MacAddress& mac, TimePoint now);
@@ -221,6 +226,8 @@ private:
     void recordCommunication(const Frame& frame, TimePoint now);
     void observeFrame(const Frame& frame, TimePoint now, bool countType);
 
+    // Full MAC addresses encoded in base36 stay stable across runs and roles.
+    std::map<MacAddress, std::string> identityIds_;
     std::map<MacAddress, NetworkState> networks_;
     std::map<MacAddress, StationInfo> stations_;
     std::map<std::pair<MacAddress, MacAddress>, LinkInfo> links_;

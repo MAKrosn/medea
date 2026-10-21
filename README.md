@@ -64,10 +64,16 @@ are counted as `?`. `Mapped frames` separates unicast, broadcast, multicast, and
 the subset decoded from headers only. Rejection reasons appear on the live
 screen. An empty Devices table reports when only group traffic was decoded or
 when no usable unicast headers were received.
+Each device and access point has a generated ID displayed in square brackets
+after its MAC address, for example `02:00:00:00:00:01 [S27TO3CX]`. IDs encode the
+full 48-bit MAC address in uppercase base 36, so they are unique per MAC and stay
+the same across restarts, discovery order, and changes in device/AP role. The same
+ID appears throughout the tables and frame details.
 The compact screen shows network activity and broadcast/multicast frame counts,
-device transmit/receive totals and latest BSSID, and communication frame/byte
-counts in each direction. The full report retains the additional columns
-described below.
+device transmit/receive totals, and communication frame counts in each direction.
+It includes the latest BSSID and communication byte counts when the terminal is
+wide enough for the full MAC addresses and IDs. The full report retains the
+additional columns described below.
 
 - Networks are identified by BSSID; two BSSIDs advertising the same SSID remain
   separate records. SSIDs are escaped and shortened for display. `MHz` is capture

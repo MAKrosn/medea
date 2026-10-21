@@ -17,6 +17,7 @@ from pathlib import Path
 CLEAR = "\x1b[3J\x1b[2J\x1b[H"
 AP = "02:00:00:00:00:01"
 CLIENT = "02:00:00:00:01:01"
+ID_TOKEN = r"[0-9A-Z]{1,10}"
 
 
 def require(condition, message):
@@ -24,10 +25,33 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def check_identity_ids(screens):
+    identities = {}
+    appearances = {AP: 0, CLIENT: 0}
+    for screen in screens:
+        tables = screen.split("Unparsed captures:", 1)[0].split("Networks:", 1)[-1]
+        for mac in (AP, CLIENT):
+            matches = list(re.finditer(re.escape(mac), tables))
+            appearances[mac] += bool(matches)
+            for match in matches:
+                bracket = re.match(r" \[(" + ID_TOKEN + r")\]", tables[match.end():])
+                require(bracket is not None,
+                        "every device and access point MAC must be followed by its bracketed ID")
+                identity = bracket.group(1)
+                require(identities.setdefault(mac, identity) == identity,
+                        "one MAC must retain its ID across tables and refreshes")
+    require(all(count >= 2 for count in appearances.values()),
+            "both identities must appear in repeated statistics refreshes")
+    require(len(set(identities.values())) == 2,
+            "client and access point must have distinct IDs")
+    return identities
+
+
 def check_output(output, frames, header_only=False):
     require(output.startswith(CLEAR), "first statistics refresh must clear the terminal")
     screens = output.split(CLEAR)[1:]
     require(len(screens) >= 2, "expected repeated statistics refreshes")
+    identities = check_identity_ids(screens)
     require("Communications:" in screens[-1], "communication table missing from final screen")
     table = screens[-1].split("Communications:", 1)[1].split("Unparsed captures:", 1)[0]
     pairs = [line for line in table.splitlines() if AP in line and CLIENT in line]
@@ -52,7 +76,16 @@ def check_output(output, frames, header_only=False):
                 "complete headers must remain accepted when data bodies are missing")
     require("restored medea-test0 to managed mode" in output, "normal cleanup missing")
     if frames:
-        require("data sub=0" in output, "--frames must include frame diagnostics with statistics")
+        diagnostics = [line for line in output.splitlines() if "data sub=0" in line]
+        require(diagnostics, "--frames must include frame diagnostics with statistics")
+        for line in diagnostics:
+            for field in ("ra", "ta", "bssid"):
+                address = re.search(r"\b" + field + r"=(" + AP + "|" + CLIENT +
+                                    r") \[(" + ID_TOKEN + r")\]", line)
+                require(address is not None and
+                        identities[address.group(1)] == address.group(2),
+                        "frame diagnostics must reuse table IDs for " + field + ": " + line)
+    return identities
 
 
 def run_pipe(binary, environment, frames, hopping=False, header_only=False):
@@ -73,16 +106,17 @@ def run_pipe(binary, environment, frames, hopping=False, header_only=False):
             if not chunk:
                 break
             captured.extend(chunk)
-            if captured.count(CLEAR.encode()) >= 2 and b"3 received, 3 decoded" in captured:
+            if captured.count(CLEAR.encode()) >= 3 and b"3 received, 3 decoded" in captured:
                 break
         process.send_signal(signal.SIGINT)
         stdout, stderr = process.communicate(timeout=5)
         require(process.returncode == 0, "CLI failed: " + stderr.decode(errors="replace"))
         require(not stderr, "unexpected runtime errors: " + stderr.decode(errors="replace"))
         decoded = (captured + stdout).decode()
-        check_output(decoded, frames, header_only)
+        identities = check_output(decoded, frames, header_only)
         if hopping:
             require("hopping 2 frequencies" in decoded, "automatic channel discovery did not run")
+        return identities
     finally:
         if process.poll() is None:
             process.kill()
@@ -119,6 +153,7 @@ def run_terminal(binary, environment):
         decoded = output.decode().replace("\r\n", "\n")
         screens = decoded.split(CLEAR)[1:]
         require(len(screens) >= 4, "n/p keys must trigger a fresh screen")
+        identities = check_identity_ids(screens)
         require(any("Page 2 |" in screen for screen in screens), "n key did not select next page")
         require("Page 1 |" in screens[-1], "p key did not return to the first page")
         for screen in screens:
@@ -130,8 +165,9 @@ def run_terminal(binary, environment):
         table = screens[-1].split("Communications:", 1)[1].split("Unparsed captures:", 1)[0]
         pairs = [line for line in table.splitlines() if AP in line and CLIENT in line]
         require(len(pairs) == 1 and
-                re.search(re.escape(AP) + r"\s+1\s+1\s+", pairs[0]) is not None,
+                re.search(re.escape(AP) + r" \[" + ID_TOKEN + r"\]\s+1\s+1(?:\s|$)", pairs[0]) is not None,
                 "terminal must display one AP/client row with one frame in each direction")
+        return identities
     finally:
         if process.poll() is None:
             process.kill()
@@ -152,11 +188,14 @@ esac
 """ if name == "iw" else "") + "exit 0\n")
             command.chmod(0o755)
         environment = dict(os.environ, LD_PRELOAD=shim, PATH=directory)
-        run_pipe(binary, environment, False)
-        run_pipe(binary, environment, True)
-        run_pipe(binary, environment, False, hopping=True)
-        run_pipe(binary, environment, True, header_only=True)
-        run_terminal(binary, environment)
+        identities = run_pipe(binary, environment, False)
+        for frames, hopping, header_only in ((True, False, False),
+                                             (False, True, False),
+                                             (True, False, True)):
+            require(run_pipe(binary, environment, frames, hopping, header_only) == identities,
+                    "device and access point IDs must remain stable across CLI runs")
+        require(run_terminal(binary, environment) == identities,
+                "terminal IDs must match earlier CLI runs")
     print("passed: real CLI refresh, devices, communications, header recovery, frame counts, paging, and terminal restoration")
 
 

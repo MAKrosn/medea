@@ -93,12 +93,39 @@ void inferActivity(LinkInfo& device)
 
 } // namespace
 
+std::string NetworkMapModule::identityId(const MacAddress& mac)
+{
+    const auto [position, inserted] = identityIds_.try_emplace(mac);
+    if (inserted) {
+        uint64_t value = 0;
+        for (const auto byte : mac)
+            value = (value << 8) | byte;
+        constexpr char digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        auto& id = position->second;
+        do {
+            id.push_back(digits[value % 36]);
+            value /= 36;
+        } while (value != 0);
+        std::reverse(id.begin(), id.end());
+    }
+    return position->second;
+}
+
+std::optional<std::string> NetworkMapModule::findIdentityId(const MacAddress& mac) const
+{
+    const auto found = identityIds_.find(mac);
+    if (found == identityIds_.end())
+        return std::nullopt;
+    return found->second;
+}
+
 NetworkMapModule::NetworkState& NetworkMapModule::network(const MacAddress& bssid, TimePoint now)
 {
     auto [position, inserted] = networks_.try_emplace(bssid);
     auto& state = position->second;
     if (inserted) {
         state.info.bssid = bssid;
+        state.info.id = identityId(bssid);
         state.info.firstSeen = now;
         state.info.lastSeen = now;
     }
@@ -114,6 +141,7 @@ StationInfo& NetworkMapModule::station(const MacAddress& mac, TimePoint now)
     auto& info = position->second;
     if (inserted) {
         info.mac = mac;
+        info.id = identityId(mac);
         info.firstSeen = now;
         info.lastSeen = now;
     }

@@ -211,21 +211,23 @@ static const char *typeName(unsigned type)
     }
 }
 
-static std::string macText(const std::array<uint8_t, 6> &mac)
+static std::string macText(const std::array<uint8_t, 6> &mac,
+                           const NetworkMapModule& networkMap)
 {
     char text[18];
     std::snprintf(text, sizeof(text), "%02x:%02x:%02x:%02x:%02x:%02x",
                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    return text;
+    const auto id = networkMap.findIdentityId(mac);
+    return std::string(text) + (id ? " [" + *id + "]" : "");
 }
 
-static std::string frameText(const Frame &frame)
+static std::string frameText(const Frame &frame, const NetworkMapModule& networkMap)
 {
     std::ostringstream out;
     out << typeName(frame.type) << " sub=" << static_cast<unsigned>(frame.subtype)
-        << " len=" << frame.bytes.size() << " ra=" << macText(frame.receiver);
+        << " len=" << frame.bytes.size() << " ra=" << macText(frame.receiver, networkMap);
     if (frame.hasTransmitter) {
-        out << " ta=" << macText(frame.transmitter);
+        out << " ta=" << macText(frame.transmitter, networkMap);
     }
     if (frame.bytes.size() >= 2) {
         const uint8_t flags = frame.bytes[1];
@@ -247,7 +249,7 @@ static std::string frameText(const Frame &frame)
             bssid = frame.receiver;
         }
         if (bssid)
-            out << macText(*bssid);
+            out << macText(*bssid, networkMap);
         else
             out << '-';
     }
@@ -500,7 +502,7 @@ int main(int argc, char **argv)
         if (networkMap.observeCapture(buf.data(), static_cast<size_t>(n),
                                       NetworkMapModule::Clock::now(), &frame)) {
             if (printFrames) {
-                recentFrames.push_back(frameText(frame));
+                recentFrames.push_back(frameText(frame, networkMap));
                 while (recentFrames.size() > 2)
                     recentFrames.pop_front();
             }

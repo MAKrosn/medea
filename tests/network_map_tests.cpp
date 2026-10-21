@@ -173,6 +173,14 @@ const NetworkInfo &network(const NetworkSnapshot &snapshot, const Mac &bssid = a
     return *found;
 }
 
+const StationInfo &station(const NetworkSnapshot &snapshot, const Mac &mac = client)
+{
+    const auto found = std::find_if(snapshot.stations.begin(), snapshot.stations.end(),
+        [&](const auto &info) { return info.mac == mac; });
+    check(found != snapshot.stations.end(), "expected station absent from snapshot");
+    return *found;
+}
+
 const LinkInfo &link(const NetworkSnapshot &snapshot, const Mac &bssid = ap,
                      const Mac &station = client)
 {
@@ -242,6 +250,110 @@ void testAdvertisements()
     const auto orderedSnapshot = ordered.snapshot();
     check(network(orderedSnapshot).ssid && *network(orderedSnapshot).ssid == "ordered",
           "management HT-control must shift fixed fields and information elements");
+}
+
+void testUniqueIdentityIds()
+{
+    NetworkMapModule map;
+    check(!map.findIdentityId(ap) && !map.findIdentityId(broadcast) &&
+          !map.findIdentityId(Mac{}),
+          "unknown and group addresses must not receive IDs from a lookup");
+    // Discover networks in reverse MAC order; IDs encode their MAC addresses,
+    // independently of discovery or snapshot order.
+    map.observe(decode(advertisement(8, "second", 1, secondAp)), at(0));
+    map.observe(decode(advertisement(8, "first", 1)), at(1));
+    const auto advertised = map.snapshot();
+    check(network(advertised, secondAp).id == "SY18ZR69" &&
+          network(advertised).id == "SY18ZR68",
+          "network-only observations must receive distinct base36 MAC IDs");
+    check(map.findIdentityId(secondAp) == "SY18ZR69" &&
+          map.findIdentityId(ap) == "SY18ZR68" &&
+          !map.findIdentityId(client) && !map.findIdentityId(broadcast),
+          "identity lookup must find network-only APs without allocating unknown IDs");
+    check(advertised.stations.empty(), "assigning an AP ID must not create a device row");
+
+    map.observe(decode(data(1, secondAp, secondClient, wired)), at(2));
+    map.observe(decode(data(1, ap, client, wired)), at(3));
+    const auto snapshot = map.snapshot();
+    check(station(snapshot, secondAp).id == network(snapshot, secondAp).id &&
+          station(snapshot, ap).id == network(snapshot).id,
+          "an AP and its device row must share the same MAC identity ID");
+    check(station(snapshot, secondClient).id == "XCI08H41" &&
+          station(snapshot).id == "XCI08H40",
+          "device IDs must uniquely encode their MAC addresses");
+    check(map.findIdentityId(secondClient) == "XCI08H41" &&
+          map.findIdentityId(client) == "XCI08H40",
+          "identity lookup must agree with device IDs");
+    check(network(advertised, secondAp).id == network(snapshot, secondAp).id &&
+          network(advertised).id == network(snapshot).id,
+          "later device discovery must preserve network IDs in every snapshot");
+
+    NetworkMapModule anotherSession;
+    anotherSession.observe(decode(data(1, ap, client, wired)), at(0));
+    anotherSession.observe(decode(data(1, secondAp, secondClient, wired)), at(1));
+    const auto restarted = anotherSession.snapshot();
+    check(network(restarted).id == network(snapshot).id &&
+          network(restarted, secondAp).id == network(snapshot, secondAp).id &&
+          station(restarted).id == station(snapshot).id &&
+          station(restarted, secondClient).id == station(snapshot, secondClient).id,
+          "independent sessions and discovery orders must produce identical IDs");
+}
+
+void testStableIdentityIds()
+{
+    NetworkMapModule map;
+    map.observe(decode(control(11, secondAp, true)), at(0));
+    const auto unknown = map.snapshot();
+    const auto apId = station(unknown, secondAp).id;
+    const auto clientId = station(unknown).id;
+    check(unknown.networks.empty() && apId == "SY18ZR69" && clientId == "XCI08H40",
+          "unknown unicast endpoints must receive distinct device IDs");
+
+    map.observe(decode(advertisement(8, "discovered", 1, secondAp)), at(1));
+    auto snapshot = map.snapshot();
+    check(network(snapshot, secondAp).id == apId &&
+          station(snapshot, secondAp).id == apId && station(snapshot).id == clientId,
+          "discovering an endpoint's AP role must preserve all identity IDs");
+
+    map.tick(at(40));
+    snapshot = map.snapshot();
+    check(network(snapshot, secondAp).stale && station(snapshot).stale &&
+          network(snapshot, secondAp).id == apId && station(snapshot).id == clientId,
+          "stale state must retain network and device identity IDs");
+
+    map.observe(decode(data(1, secondAp, client, wired)), at(41));
+    map.observe(decode(data(1, ap, client, wired)), at(42));
+    snapshot = map.snapshot();
+    check(!network(snapshot, secondAp).stale && !station(snapshot).stale &&
+          network(snapshot, secondAp).id == apId && station(snapshot).id == clientId,
+          "new observations and a second network link must retain existing IDs");
+    check(network(snapshot).id == "SY18ZR68" && station(snapshot, ap).id == "SY18ZR68",
+          "a newly discovered MAC must receive its own ID after earlier activity expires");
+    check(station(unknown, secondAp).id == apId && station(unknown).id == clientId,
+          "later observations must leave IDs in previous snapshots unchanged");
+}
+
+void testIdentityEncodingBoundaries()
+{
+    const std::vector<std::pair<Mac, std::string>> cases{
+        {{0x00, 0x00, 0x00, 0x00, 0x00, 0x01}, "1"},
+        {{0x00, 0x00, 0x00, 0x00, 0x00, 0x23}, "Z"},
+        {{0x00, 0x00, 0x00, 0x00, 0x00, 0x24}, "10"},
+        {{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}, "S27TO3CX"},
+        {{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff}, "2RDUPKTW5B"},
+    };
+    NetworkMapModule map;
+    for (const auto& [mac, expected] : cases) {
+        map.observe(decode(advertisement(8, "boundary", 1, mac)), at(0));
+        check(map.findIdentityId(mac) == expected,
+              "IDs must use uppercase base36 without truncating any of the 48 MAC bits");
+    }
+    const auto snapshot = map.snapshot();
+    check(snapshot.networks.size() == cases.size() && snapshot.stations.empty(),
+          "encoding boundaries must preserve distinct network-only identities");
+    for (const auto& [mac, expected] : cases)
+        check(network(snapshot, mac).id == expected,
+              "network IDs must preserve the canonical encoding in snapshots");
 }
 
 void testInfrastructureAttribution()
@@ -1068,6 +1180,9 @@ int main()
 {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"advertisements and BSS roles", testAdvertisements},
+        {"unique IDs across devices and network-only APs", testUniqueIdentityIds},
+        {"identity IDs survive role discovery and stale observations", testStableIdentityIds},
+        {"identity IDs encode all 48 MAC bits in base36", testIdentityEncodingBoundaries},
         {"infrastructure address attribution", testInfrastructureAttribution},
         {"ambiguous data/control attribution", testUnassignedTraffic},
         {"00 DS peer traffic discovers both BSS devices", testNoDsPeerDeviceDiscovery},

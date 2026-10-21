@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <iostream>
@@ -189,6 +190,29 @@ std::string macText(const MacAddress& mac)
     std::snprintf(text, sizeof(text), "%02x:%02x:%02x:%02x:%02x:%02x",
                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     return text;
+}
+
+std::string identityText(const MacAddress& mac, const std::string& id)
+{
+    return macText(mac) + " [" + id + "]";
+}
+
+void checkRenderedIds(const std::string& text, const NetworkSnapshot& snapshot)
+{
+    const auto checkIdentity = [&text](const MacAddress& mac, const std::string& id) {
+        check(!id.empty(), "identified rendering fixture has a missing ID");
+        const auto address = macText(mac);
+        const auto identity = identityText(mac, id);
+        for (size_t offset = 0; (offset = text.find(address, offset)) != std::string::npos;
+             offset += identity.size()) {
+            check(text.compare(offset, identity.size(), identity) == 0,
+                  "MAC has a missing, truncated, or inconsistent ID: " + address);
+        }
+    };
+    for (const auto& network : snapshot.networks)
+        checkIdentity(network.bssid, network.id);
+    for (const auto& device : snapshot.stations)
+        checkIdentity(device.mac, device.id);
 }
 
 MacAddress numberedMac(uint8_t category, size_t index)
@@ -492,6 +516,73 @@ void everyStatisticsScreenClearsTerminal()
     screenBody(fixed);
 }
 
+void idsFollowMacAcrossRolesAndViews()
+{
+    NetworkMapModule map;
+    Bytes rts(16);
+    rts[0] = 0xb4;
+    address(rts, 4, ap);
+    address(rts, 10, firstDevice);
+    capture(map, rts, 0);
+    const auto initial = map.snapshot();
+    check(initial.networks.empty() && initial.stations.size() == 2,
+          "ID promotion fixture must start with two devices and no known AP");
+    const auto apDevice = std::find_if(initial.stations.begin(), initial.stations.end(),
+                                     [](const StationInfo& device) { return device.mac == ap; });
+    check(apDevice != initial.stations.end() && !apDevice->id.empty(),
+          "unclassified AP device needs an ID before network discovery");
+    const auto apId = apDevice->id;
+    const auto initialOutput = renderNetworkMap(initial, at(1), "mon0", "hopping", true);
+    checkRenderedIds(initialOutput, initial);
+    check(row(initialOutput, macText(ap)).find(identityText(ap, apId)) != std::string::npos,
+          "unclassified device row omitted its ID");
+
+    capture(map, beacon(ap, "first"), 1);
+    capture(map, beacon(otherAp, "second"), 2);
+    capture(map, data(1, ap, firstDevice, secondDevice), 3);
+    capture(map, data(1, otherAp, firstDevice, secondDevice), 4);
+    const auto snapshot = map.snapshot();
+    const auto network = std::find_if(snapshot.networks.begin(), snapshot.networks.end(),
+                                     [](const NetworkInfo& value) { return value.bssid == ap; });
+    check(network != snapshot.networks.end() && network->id == apId,
+          "AP discovery changed the ID for its existing device MAC");
+    for (const auto& previous : initial.stations) {
+        const auto current = std::find_if(snapshot.stations.begin(), snapshot.stations.end(),
+            [&previous](const StationInfo& device) { return device.mac == previous.mac; });
+        check(current != snapshot.stations.end() && current->id == previous.id,
+              "later observations changed an existing device ID");
+    }
+
+    const auto full = renderNetworkMap(snapshot, at(5), "mon0", "hopping", true);
+    checkRenderedIds(full, snapshot);
+    const auto apRow = row(full, macText(ap));
+    check(apRow.find(identityText(ap, apId)) != std::string::npos &&
+          apRow.find("AP") != std::string::npos,
+          "AP role must keep the same bracketed ID in the device table");
+    const auto clientRow = row(full, macText(firstDevice));
+    for (const auto& observedNetwork : snapshot.networks)
+        check(clientRow.find(identityText(observedNetwork.bssid, observedNetwork.id)) !=
+                  std::string::npos,
+              "device network history omitted the observed BSSID ID");
+
+    StatisticsScreenOptions options;
+    options.columns = 80;
+    options.rows = 24;
+    const auto compact = boundedScreen(snapshot, options);
+    checkRenderedIds(compact, snapshot);
+    const auto compactDevices = section(compact, "Devices:", "Communications:");
+    const auto compactAp = pairRow(compactDevices, identityText(ap, apId), "AP");
+    check(!compactAp.empty(), "compact AP device row omitted its stable ID or role");
+    const auto latestNetwork = std::find_if(snapshot.networks.begin(), snapshot.networks.end(),
+        [](const NetworkInfo& value) { return value.bssid == otherAp; });
+    check(latestNetwork != snapshot.networks.end(), "latest network fixture missing");
+    options.columns = 120;
+    const auto wide = boundedScreen(snapshot, options);
+    checkRenderedIds(wide, snapshot);
+    pairRow(section(wide, "Devices:", "Communications:"), macText(firstDevice),
+            identityText(otherAp, latestNetwork->id));
+}
+
 void terminalSizedScreenKeepsEveryTableVisible()
 {
     NetworkMapModule map;
@@ -523,10 +614,10 @@ void terminalSizedScreenKeepsEveryTableVisible()
               "bounded screen hid network identity or broadcast/multicast statistics");
         const auto network = pairRow(networks, "02:00:00:00:00:01", "terminal");
         std::istringstream networkFields(network);
-        std::string bssid, ssid;
+        std::string bssid, bssidId, ssid;
         double dataRate = 0, upRate = 0, downRate = 0;
         uint64_t broadcasts = 0, multicasts = 0;
-        check(static_cast<bool>(networkFields >> bssid >> ssid >> dataRate >> upRate >>
+        check(static_cast<bool>(networkFields >> bssid >> bssidId >> ssid >> dataRate >> upRate >>
                                 downRate >> broadcasts >> multicasts) &&
               broadcasts == 2 && multicasts == 1,
               "bounded network statistics lost broadcast or multicast frame counts");
@@ -539,12 +630,14 @@ void terminalSizedScreenKeepsEveryTableVisible()
         const auto communication = pairRow(communications, "02:00:00:00:01:01",
                                             "02:00:00:00:00:01");
         std::istringstream fields(communication);
-        std::string endpointA, endpointB;
+        std::string endpointA, endpointAId, endpointB, endpointBId;
         uint64_t up = 0, down = 0;
-        check(static_cast<bool>(fields >> endpointA >> endpointB >> up >> down) &&
+        check(static_cast<bool>(fields >> endpointA >> endpointAId >> endpointB >> endpointBId >>
+                                up >> down) &&
               endpointA == "02:00:00:00:01:01" &&
               endpointB == "02:00:00:00:00:01" && up == 3 && down == 2,
               "visible communication row lost its full MACs or bidirectional counts");
+        checkRenderedIds(output, snapshot);
         for (const auto& group : {"ff:ff:ff:ff:ff:ff", "01:00:5e:00:00:01"})
             check(devices.find(group) == std::string::npos &&
                   communications.find(group) == std::string::npos,
@@ -558,6 +651,7 @@ NetworkSnapshot crowdedSnapshot()
     for (size_t i = 0; i < 30; ++i) {
         NetworkInfo network;
         network.bssid = numberedMac(1, i);
+        network.id = "AP000000" + std::to_string(i + 10);
         network.ssid = "network-" + std::to_string(i);
         network.role = NetworkRole::AccessPoint;
         network.frequencyMhz = 2412;
@@ -568,6 +662,7 @@ NetworkSnapshot crowdedSnapshot()
     for (size_t i = 0; i < 60; ++i) {
         StationInfo station;
         station.mac = numberedMac(2, i);
+        station.id = "DV000000" + std::to_string(i + 10);
         station.firstSeen = station.lastSeen = at(1);
         station.totals.dataFrames = i + 1;
         snapshot.stations.push_back(station);
@@ -612,6 +707,7 @@ void paginationExposesAllRowsWithoutLosingOtherTables()
     for (size_t page = 0; page < 60; ++page) {
         options.page = page;
         const auto output = boundedScreen(snapshot, options);
+        checkRenderedIds(output, snapshot);
         const auto networks = section(output, "Networks:", "Devices:");
         const auto devices = section(output, "Devices:", "Communications:");
         const auto communications = output.substr(output.find("Communications:"));
@@ -636,6 +732,14 @@ void paginationExposesAllRowsWithoutLosingOtherTables()
             for (const auto& line : screenLines(communications)) {
                 if (line.find(macText(*snapshot.communications[i].endpointA)) != std::string::npos &&
                     line.find(macText(*snapshot.communications[i].endpointB)) != std::string::npos) {
+                    std::istringstream fields(line);
+                    std::string first, firstId, second, secondId;
+                    uint64_t up = 0, down = 0;
+                    check(static_cast<bool>(fields >> first >> firstId >> second >> secondId >>
+                                            up >> down) &&
+                          up == snapshot.communications[i].uplinkFrames &&
+                          down == snapshot.communications[i].downlinkFrames,
+                          "ten-character IDs displaced compact communication frame counters");
                     seenCommunications[i] = true;
                     visibleCommunications.push_back(i);
                     break;
@@ -665,6 +769,57 @@ void paginationExposesAllRowsWithoutLosingOtherTables()
     check(snapshot.networks.size() == 30 && snapshot.stations.size() == 60 &&
           snapshot.communications.size() == 50 && snapshot.links.size() == 60,
           "screen pagination changed the retained network snapshot");
+
+    checkRenderedIds(renderNetworkMap(snapshot, at(10), "mon0", "hopping", true), snapshot);
+    auto resorted = snapshot;
+    std::reverse(resorted.networks.begin(), resorted.networks.end());
+    std::reverse(resorted.stations.begin(), resorted.stations.end());
+    std::reverse(resorted.communications.begin(), resorted.communications.end());
+    for (size_t i = 0; i < resorted.networks.size(); ++i)
+        resorted.networks[i].lastSeen = at(2 + static_cast<int>((i * 7) % 30));
+    for (size_t i = 0; i < resorted.stations.size(); ++i)
+        resorted.stations[i].lastSeen = at(2 + static_cast<int>((i * 7) % 60));
+    for (size_t i = 0; i < resorted.communications.size(); ++i)
+        resorted.communications[i].lastSeen = at(2 + static_cast<int>((i * 7) % 50));
+    options.page = 0;
+    check(boundedScreen(snapshot, options) != boundedScreen(resorted, options),
+          "ID sorting fixture did not change the first page");
+    for (size_t page = 0; page < 60; ++page) {
+        options.page = page;
+        checkRenderedIds(boundedScreen(resorted, options), snapshot);
+    }
+
+    options.columns = 120;
+    std::vector<bool> verifiedCommunicationBytes(snapshot.communications.size());
+    for (size_t page = 0; page < 60; ++page) {
+        options.page = page;
+        const auto output = boundedScreen(snapshot, options);
+        checkRenderedIds(output, snapshot);
+        const auto communications = section(output, "Communications:", "Unparsed captures:");
+        for (size_t i = 0; i < snapshot.communications.size(); ++i) {
+            const auto& communication = snapshot.communications[i];
+            for (const auto& line : screenLines(communications)) {
+                if (line.find(macText(*communication.endpointA)) == std::string::npos ||
+                    line.find(macText(*communication.endpointB)) == std::string::npos)
+                    continue;
+                std::istringstream fields(line);
+                std::string first, firstId, second, secondId;
+                uint64_t up = 0, down = 0;
+                double upKiB = 0, downKiB = 0;
+                check(static_cast<bool>(fields >> first >> firstId >> second >> secondId >>
+                                        up >> down >> upKiB >> downKiB) &&
+                      up == communication.uplinkFrames && down == communication.downlinkFrames &&
+                      std::abs(upKiB - communication.uplinkBytes / 1024.0) < 0.01 &&
+                      std::abs(downKiB - communication.downlinkBytes / 1024.0) < 0.01,
+                      "wide compact screen lost frame or byte counters beside full IDs");
+                verifiedCommunicationBytes[i] = true;
+                break;
+            }
+        }
+    }
+    check(std::all_of(verifiedCommunicationBytes.begin(), verifiedCommunicationBytes.end(),
+                      [](bool verified) { return verified; }),
+          "wide compact pagination omitted communication counters");
 }
 
 void diagnosticFramesCannotScrollOrControlStatistics()
@@ -813,6 +968,8 @@ void allCaptureTypesAndHeaderRecoveryRemainVisible()
         check(output.find("Mapped frames: 19 unicast, 6 broadcast, 8 multicast, 2 header-only") !=
                   std::string::npos,
               "mapping coverage must include assigned/unassigned groups and recovered headers");
+        check(output.find(" []") == std::string::npos,
+              "synthetic snapshots without IDs must not display an empty ID");
     }
     check(full.find("Header-only recovery:") != std::string::npos &&
           full.find("malformed information elements") != std::string::npos,
@@ -836,13 +993,14 @@ int main()
         receiverOnlyApAndOtherUnicastFramesShowDevices();
         metadataChangesKeepOneCommunicationRow();
         everyStatisticsScreenClearsTerminal();
+        idsFollowMacAcrossRolesAndViews();
         terminalSizedScreenKeepsEveryTableVisible();
         paginationExposesAllRowsWithoutLosingOtherTables();
         diagnosticFramesCannotScrollOrControlStatistics();
         groupOnlyCapturesExplainEmptyDeviceAndCommunicationTables();
         rejectionReasonStaysVisibleBesideEmptyTables();
         allCaptureTypesAndHeaderRecoveryRemainVisible();
-        std::cout << "19/19 network view scenarios passed\n";
+        std::cout << "20/20 network view scenarios passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "FAIL network view: " << error.what() << '\n';
