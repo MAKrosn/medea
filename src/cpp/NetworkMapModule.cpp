@@ -97,16 +97,20 @@ std::string NetworkMapModule::identityId(const MacAddress& mac)
 {
     const auto [position, inserted] = identityIds_.try_emplace(mac);
     if (inserted) {
-        uint64_t value = 0;
-        for (const auto byte : mac)
-            value = (value << 8) | byte;
-        constexpr char digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        constexpr char alphabet[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         auto& id = position->second;
-        do {
-            id.push_back(digits[value % 36]);
-            value /= 36;
-        } while (value != 0);
-        std::reverse(id.begin(), id.end());
+        id.reserve(8);
+        // Six MAC bytes form two complete base64 blocks, without padding.
+        for (size_t offset = 0; offset < mac.size(); offset += 3) {
+            const uint32_t block = (static_cast<uint32_t>(mac[offset]) << 16) |
+                                   (static_cast<uint32_t>(mac[offset + 1]) << 8) |
+                                   mac[offset + 2];
+            id.push_back(alphabet[(block >> 18) & 0x3f]);
+            id.push_back(alphabet[(block >> 12) & 0x3f]);
+            id.push_back(alphabet[(block >> 6) & 0x3f]);
+            id.push_back(alphabet[block & 0x3f]);
+        }
     }
     return position->second;
 }

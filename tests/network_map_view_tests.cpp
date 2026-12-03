@@ -583,6 +583,155 @@ void idsFollowMacAcrossRolesAndViews()
             identityText(otherAp, latestNetwork->id));
 }
 
+std::vector<std::string> filteredViews(const NetworkSnapshot& snapshot,
+                                     const std::string& query)
+{
+    std::vector<std::string> outputs{
+        renderNetworkMap(snapshot, at(10), "mon0", "hopping", true, query)};
+    for (const size_t columns : {80, 120}) {
+        StatisticsScreenOptions options;
+        options.columns = columns;
+        options.rows = 24;
+        options.idFilter = query;
+        outputs.push_back(boundedScreen(snapshot, options));
+    }
+    return outputs;
+}
+
+void idFilterMatchesOwnIdentityAndRetainsCommunicationContext()
+{
+    NetworkMapModule map;
+    capture(map, beacon(ap, "lab"), 0);
+    capture(map, beacon(otherAp, "guest"), 0);
+    capture(map, data(1, ap, firstDevice, secondDevice), 1);
+    capture(map, data(1, otherAp, secondDevice, firstDevice), 2);
+    capture(map, data(0, firstDevice, secondDevice, ap), 3);
+    capture(map, data(0, secondDevice, firstDevice, otherAp), 4);
+    Bytes groupAck(10);
+    groupAck[0] = 0xd4;
+    address(groupAck, 4, broadcast);
+    capture(map, groupAck, 5);
+    const auto snapshot = map.snapshot();
+    const auto apId = *map.findIdentityId(ap);
+    const auto clientId = *map.findIdentityId(firstDevice);
+    check(renderNetworkMap(snapshot, at(10), "mon0", "hopping", true)
+              .find("<unassigned>") != std::string::npos,
+          "filter fixture must include an unassigned group summary");
+
+    for (const auto& query : {clientId, clientId.substr(clientId.size() - 2)}) {
+        for (const auto& output : filteredViews(snapshot, query)) {
+            const auto networks = section(output, "Networks:", "Devices:");
+            const auto devices = section(output, "Devices:", "Communications:");
+            const auto communications = section(output, "Communications:", "Unparsed captures:");
+            check(networks.find(macText(ap)) == std::string::npos &&
+                  networks.find(macText(otherAp)) == std::string::npos &&
+                  networks.find("<unassigned>") == std::string::npos,
+                  "client filtering must exclude AP and unassigned network rows");
+            row(output, macText(firstDevice));
+            for (const auto& hidden : {ap, otherAp, secondDevice})
+                check(deviceRows(output, macText(hidden)).empty(),
+                      "device filtering must match its own ID rather than BSSID context");
+            pairRow(communications, macText(firstDevice), macText(ap));
+            pairRow(communications, macText(firstDevice), macText(secondDevice));
+            check(communications.find(macText(otherAp)) == std::string::npos,
+                  "client filtering retained an unrelated communication");
+            checkRenderedIds(output, snapshot);
+        }
+    }
+
+    for (const auto& output : filteredViews(snapshot, apId)) {
+        const auto networks = section(output, "Networks:", "Devices:");
+        const auto communications = section(output, "Communications:", "Unparsed captures:");
+        check(networks.find(identityText(ap, apId)) != std::string::npos &&
+              networks.find(macText(otherAp)) == std::string::npos &&
+              networks.find("<unassigned>") == std::string::npos,
+              "AP filtering must keep only its network row");
+        const auto apRow = row(output, macText(ap));
+        check(apRow.find("AP") != std::string::npos,
+              "filtering metadata must preserve the observed AP role");
+        check(deviceRows(output, macText(firstDevice)).empty() &&
+              deviceRows(output, macText(secondDevice)).empty(),
+              "AP ID filter must not include every linked client device");
+        pairRow(communications, macText(firstDevice), macText(ap));
+        pairRow(communications, macText(firstDevice), macText(secondDevice));
+        check(communications.find(macText(otherAp)) == std::string::npos,
+              "BSSID context filtering retained an unrelated AP exchange");
+    }
+
+    const auto full = renderNetworkMap(snapshot, at(10), "mon0", "hopping", true, clientId);
+    check(row(full, macText(firstDevice)).find("lab") != std::string::npos &&
+          pairRow(section(full, "Communications:", "Unparsed captures:"),
+                  macText(firstDevice), macText(ap)).find("lab") != std::string::npos,
+          "hidden network rows must still supply SSID metadata to matching rows");
+    for (const auto& output : filteredViews(snapshot, "ag")) {
+        check(output.find("No networks match ID filter.") != std::string::npos &&
+              output.find("No devices match ID filter.") != std::string::npos &&
+              output.find("No communications match ID filter.") != std::string::npos,
+              "ID filtering must be case-sensitive and explain empty tables");
+        check(section(output, "Networks:", "Devices:").find("<unassigned>") ==
+                  std::string::npos,
+              "unassigned group traffic must not bypass an unmatched filter");
+    }
+}
+
+void base64FilterAcceptsPlusSlashAndFiltersBracketedDiagnostics()
+{
+    const MacAddress specialAp{0x02, 0x0f, 0xbe, 0xfb, 0xff, 0xff};
+    NetworkMapModule map;
+    capture(map, beacon(specialAp, "special"), 0);
+    capture(map, beacon(otherAp, "other"), 0);
+    capture(map, data(1, specialAp, firstDevice, secondDevice), 1);
+    capture(map, data(1, otherAp, secondDevice, firstDevice), 2);
+    const auto snapshot = map.snapshot();
+    const auto specialId = *map.findIdentityId(specialAp);
+    const auto clientId = *map.findIdentityId(firstDevice);
+    check(specialId == "Ag+++///", "special-character fixture must use canonical base64");
+    for (const auto& query : {"+", "/", "+/"}) {
+        for (const auto& output : filteredViews(snapshot, query)) {
+            const auto networks = section(output, "Networks:", "Devices:");
+            const auto communications = section(output, "Communications:", "Unparsed captures:");
+            check(networks.find(identityText(specialAp, specialId)) != std::string::npos &&
+                  networks.find(macText(otherAp)) == std::string::npos,
+                  "standard base64 + and / must be literal ID substring filters");
+            row(output, macText(specialAp));
+            pairRow(communications, macText(firstDevice), macText(specialAp));
+            check(communications.find(macText(secondDevice)) == std::string::npos,
+                  "special-character filter retained an unrelated communication");
+        }
+    }
+
+    for (const size_t columns : {0, 80, 120}) {
+        StatisticsScreenOptions options;
+        options.columns = columns;
+        options.rows = columns ? 24 : 0;
+        options.idFilter = clientId.substr(clientId.size() - 2);
+        options.editingIdFilter = true;
+        options.recentFrames = {
+            "keep-client ra=" + identityText(firstDevice, clientId),
+            "drop-ap ra=" + identityText(specialAp, specialId),
+            "drop-unbracketed " + clientId,
+        };
+        const auto output = columns ? boundedScreen(snapshot, options) :
+            screenBody(renderStatisticsScreen(snapshot, at(10), "mon0", "hopping", true, options));
+        check(output.find("ID filter: " + options.idFilter + " (editing)") != std::string::npos &&
+              output.find("keep-client") != std::string::npos &&
+              output.find("drop-ap") == std::string::npos &&
+              output.find("drop-unbracketed") == std::string::npos,
+              "live filter must show its query and retain only matching bracketed diagnostics");
+        options.idFilter.clear();
+        const auto cleared = columns ? boundedScreen(snapshot, options) :
+            screenBody(renderStatisticsScreen(snapshot, at(10), "mon0", "hopping", true, options));
+        check(cleared.find("ID filter: <all> (editing)") != std::string::npos,
+              "empty live filter must expose its editing state");
+        options.editingIdFilter = false;
+        options.recentFrames.clear();
+        const auto idle = columns ? boundedScreen(snapshot, options) :
+            screenBody(renderStatisticsScreen(snapshot, at(10), "mon0", "hopping", true, options));
+        check(idle.find("ID filter:") == std::string::npos,
+              "clearing the filter must restore the idle display");
+    }
+}
+
 void terminalSizedScreenKeepsEveryTableVisible()
 {
     NetworkMapModule map;
@@ -994,13 +1143,15 @@ int main()
         metadataChangesKeepOneCommunicationRow();
         everyStatisticsScreenClearsTerminal();
         idsFollowMacAcrossRolesAndViews();
+        idFilterMatchesOwnIdentityAndRetainsCommunicationContext();
+        base64FilterAcceptsPlusSlashAndFiltersBracketedDiagnostics();
         terminalSizedScreenKeepsEveryTableVisible();
         paginationExposesAllRowsWithoutLosingOtherTables();
         diagnosticFramesCannotScrollOrControlStatistics();
         groupOnlyCapturesExplainEmptyDeviceAndCommunicationTables();
         rejectionReasonStaysVisibleBesideEmptyTables();
         allCaptureTypesAndHeaderRecoveryRemainVisible();
-        std::cout << "20/20 network view scenarios passed\n";
+        std::cout << "22/22 network view scenarios passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "FAIL network view: " << error.what() << '\n';

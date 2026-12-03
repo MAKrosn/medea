@@ -10,13 +10,16 @@
 // or wireless hardware.
 std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint now,
                              const std::string& ifname,
-                             const std::string& captureStatus, bool hopping);
+                             const std::string& captureStatus, bool hopping,
+                             const std::string& idFilter = {});
 
 struct StatisticsScreenOptions {
     size_t columns = 0;
     size_t rows = 0;
     size_t page = 0;
     std::vector<std::string> recentFrames;
+    std::string idFilter;
+    bool editingIdFilter = false;
 };
 
 // Dimensions select a compact, paginated screen that cannot wrap or scroll.

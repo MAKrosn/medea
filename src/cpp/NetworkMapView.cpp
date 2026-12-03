@@ -18,6 +18,30 @@ std::string macText(const MacAddress& mac)
     return text;
 }
 
+std::string printableText(const std::string& text, bool preserveNewlines = false)
+{
+    std::string result;
+    result.reserve(text.size());
+    for (const unsigned char byte : text) {
+        if ((byte >= 0x20 && byte <= 0x7e) || (preserveNewlines && byte == '\n'))
+            result.push_back(static_cast<char>(byte));
+        else
+            result.push_back(' ');
+    }
+    return result;
+}
+
+bool idMatches(const std::string& id, const std::string& filter)
+{
+    return filter.empty() || id.find(filter) != std::string::npos;
+}
+
+std::string filterStatus(const std::string& filter, bool editing)
+{
+    return "ID filter: " + (filter.empty() ? "<all>" : printableText(filter)) +
+        (editing ? " (editing)" : "");
+}
+
 // SSIDs are arbitrary bytes. Escape them before writing to a terminal, and
 // bound the display width so a malformed name cannot overwhelm the table.
 std::string ssidText(const std::optional<std::string>& ssid)
@@ -84,7 +108,48 @@ struct AddressLabels {
     {
         return mac ? text(*mac) : "-";
     }
+
+    bool matches(const std::optional<MacAddress>& mac, const std::string& filter) const
+    {
+        if (filter.empty())
+            return true;
+        if (!mac)
+            return false;
+        const auto found = ids.find(*mac);
+        return found != ids.end() && idMatches(found->second, filter);
+    }
 };
+
+bool communicationMatches(const CommunicationInfo& communication,
+                          const AddressLabels& addresses, const std::string& filter)
+{
+    return addresses.matches(communication.endpointA, filter) ||
+        addresses.matches(communication.endpointB, filter) ||
+        addresses.matches(communication.bssid, filter) ||
+        std::any_of(communication.observedBssids.begin(), communication.observedBssids.end(),
+                    [&addresses, &filter](const MacAddress& bssid) {
+                        return addresses.matches(bssid, filter);
+                    });
+}
+
+std::vector<std::string> matchingRecentFrames(const std::vector<std::string>& frames,
+                                             const AddressLabels& addresses,
+                                             const std::string& filter)
+{
+    if (filter.empty())
+        return frames;
+    std::vector<std::string> result;
+    for (const auto& frame : frames) {
+        const bool matches = std::any_of(addresses.ids.begin(), addresses.ids.end(),
+            [&frame, &filter](const auto& entry) {
+                return idMatches(entry.second, filter) &&
+                    frame.find("[" + entry.second + "]") != std::string::npos;
+            });
+        if (matches)
+            result.push_back(frame);
+    }
+    return result;
+}
 
 const char* evidenceName(LinkEvidence evidence)
 {
@@ -210,18 +275,19 @@ const UnparsedCaptureInfo* mainRejection(const NetworkSnapshot& snapshot)
         });
 }
 
-} // namespace
-
-std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint now,
-                             const std::string& ifname,
-                             const std::string& captureStatus, bool hopping)
+std::string networkMapText(const NetworkSnapshot& snapshot, NetworkTimePoint now,
+                           const std::string& ifname,
+                           const std::string& captureStatus, bool hopping,
+                           const std::string& idFilter, bool editingIdFilter)
 {
     const AddressLabels addresses(snapshot);
     std::ostringstream out;
     out << "Network map on " << ifname << " (monitor mode, " << captureStatus << ") | "
         << snapshot.networks.size() << " networks, " << snapshot.stations.size()
-        << " devices\n"
-        << "Captures: " << snapshot.receivedCaptures << " received, "
+        << " devices";
+    if (!idFilter.empty() || editingIdFilter)
+        out << " | " << filterStatus(idFilter, editingIdFilter);
+    out << "\nCaptures: " << snapshot.receivedCaptures << " received, "
         << snapshot.observedFrames << " decoded, " << snapshot.rejectedCaptures << " rejected\n"
         << captureTypeLine(snapshot) << '\n'
         << mappedFrameLine(snapshot) << '\n'
@@ -255,7 +321,11 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
         << std::setw(12) << "Bcast frames" << ' ' << std::setw(10) << "Bcast KiB" << ' '
         << std::setw(12) << "Mcast frames" << ' ' << std::setw(10) << "Mcast KiB"
         << "  Activity\n";
+    size_t shownNetworks = 0;
     for (const auto& network : snapshot.networks) {
+        if (!idMatches(network.id, idFilter))
+            continue;
+        ++shownNetworks;
         const auto frequency = network.frequencyMhz
             ? std::to_string(*network.frequencyMhz) : "-";
         std::string activity;
@@ -284,8 +354,8 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
         out << "  " << activity << '\n';
     }
     const auto& unassignedGroup = snapshot.unassignedGroupTraffic;
-    const bool hasUnassignedGroup = unassignedGroup.broadcastFrames != 0 ||
-                                    unassignedGroup.multicastFrames != 0;
+    const bool hasUnassignedGroup = idFilter.empty() &&
+        (unassignedGroup.broadcastFrames != 0 || unassignedGroup.multicastFrames != 0);
     if (hasUnassignedGroup) {
         out << std::left << std::setw(addresses.width) << "<unassigned>" << "  "
             << std::setw(24) << "<unknown>" << ' ' << std::setw(7) << "-" << ' '
@@ -296,8 +366,9 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
         groupTrafficColumns(out, unassignedGroup);
         out << "  network unknown\n";
     }
-    if (snapshot.networks.empty() && !hasUnassignedGroup)
-        out << "Waiting for network frames...\n";
+    if (shownNetworks == 0 && !hasUnassignedGroup)
+        out << (idFilter.empty() ? "Waiting for network frames..." :
+                                  "No networks match ID filter.") << '\n';
 
     out << "\nDevices:\n"
         << "One row per MAC across all networks, including APs and unassigned endpoints; current association is unverified.\n"
@@ -313,7 +384,11 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
     for (const auto& link : snapshot.links) {
         deviceLinks[link.station].push_back(&link);
     }
+    size_t shownDevices = 0;
     for (const auto& station : snapshot.stations) {
+        if (!idMatches(station.id, idFilter))
+            continue;
+        ++shownDevices;
         std::set<MacAddress> observedNetworks;
         const LinkInfo* latestLink = nullptr;
         const auto links = deviceLinks.find(station.mac);
@@ -344,8 +419,10 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
                   station.signalDbm,
                   station.totals, station.lastSeen, station.stale, now);
     }
-    if (snapshot.stations.empty())
-        out << noUnicastExplanation(snapshot, "No device addresses observed yet.") << '\n';
+    if (shownDevices == 0)
+        out << (idFilter.empty()
+            ? noUnicastExplanation(snapshot, "No device addresses observed yet.")
+            : "No devices match ID filter.") << '\n';
 
     out << "\nCommunications:\n"
         << "One row per unordered MAC pair across all networks and frame types. Up: A -> B; Down: B -> A.\n"
@@ -357,7 +434,11 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
         << std::setw(12) << "Up frames" << ' ' << std::setw(12) << "Down frames" << ' '
         << std::setw(12) << "Up KiB" << ' ' << std::setw(12) << "Down KiB" << ' '
         << std::setw(9) << "Last seen" << '\n';
+    size_t shownCommunications = 0;
     for (const auto& communication : snapshot.communications) {
+        if (!communicationMatches(communication, addresses, idFilter))
+            continue;
+        ++shownCommunications;
         auto networkName = std::string("<unknown>");
         auto bssid = addresses.text(communication.bssid);
         if (communication.observedBssids.size() > 1) {
@@ -383,8 +464,10 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
             << std::fixed << std::setprecision(0) << std::setw(8)
             << secondsSince(now, communication.lastSeen) << "s\n";
     }
-    if (snapshot.communications.empty())
-        out << noUnicastExplanation(snapshot, "No unicast communications yet.") << '\n';
+    if (shownCommunications == 0)
+        out << (idFilter.empty()
+            ? noUnicastExplanation(snapshot, "No unicast communications yet.")
+            : "No communications match ID filter.") << '\n';
 
     out << "\nUnparsed captures:\n"
         << std::left << std::setw(40) << "Category" << ' '
@@ -417,24 +500,23 @@ std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint n
         << snapshot.unassignedDataFrames << " data frames. "
         << "Rates include captured 802.11 headers and reflect sampled channel visits.\n"
         << "Connection states describe captured evidence; silence alone does not indicate a disconnect.\n"
-        << "Ctrl+C to stop.\n\n";
+        << (editingIdFilter
+            ? "Type ID to filter | Backspace: erase | Enter: keep | Esc: clear | Ctrl+C: stop.\n\n"
+            : "/: filter by ID | Esc: clear filter | Ctrl+C to stop.\n\n");
     return out.str();
 }
 
-namespace {
+} // namespace
 
-std::string printableText(const std::string& text, bool preserveNewlines = false)
+std::string renderNetworkMap(const NetworkSnapshot& snapshot, NetworkTimePoint now,
+                             const std::string& ifname,
+                             const std::string& captureStatus, bool hopping,
+                             const std::string& idFilter)
 {
-    std::string result;
-    result.reserve(text.size());
-    for (const unsigned char byte : text) {
-        if ((byte >= 0x20 && byte <= 0x7e) || (preserveNewlines && byte == '\n'))
-            result.push_back(static_cast<char>(byte));
-        else
-            result.push_back(' ');
-    }
-    return result;
+    return networkMapText(snapshot, now, ifname, captureStatus, hopping, idFilter, false);
 }
+
+namespace {
 
 std::string boundedText(const std::string& text, size_t width)
 {
@@ -517,11 +599,16 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
     const int communicationFrameWidth = std::clamp(
         (availableWidth - 2 * addresses.width - (showCommunicationBytes ? 17 : 3)) / 2,
         7, 12);
-    CompactTable networkTable{"Networks", {}, {}, "Waiting for network frames.", 1};
+    CompactTable networkTable{"Networks", {}, {}, options.idFilter.empty()
+        ? "Waiting for network frames." : "No networks match ID filter.", 1};
     CompactTable deviceTable{"Devices", {}, {},
-        noUnicastExplanation(snapshot, "No unicast device addresses observed."), 1};
+        options.idFilter.empty()
+            ? noUnicastExplanation(snapshot, "No unicast device addresses observed.")
+            : "No devices match ID filter.", 1};
     CompactTable communicationTable{"Communications", {}, {},
-        noUnicastExplanation(snapshot, "No unicast communications yet."), 1};
+        options.idFilter.empty()
+            ? noUnicastExplanation(snapshot, "No unicast communications yet.")
+            : "No communications match ID filter.", 1};
     {
         std::ostringstream header;
         header << std::left << std::setw(addresses.width) << "BSSID [ID]" << ' '
@@ -537,12 +624,14 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
         knownNetworks.insert(network->bssid);
         if (network->role == NetworkRole::AccessPoint)
             accessPoints.insert(network->bssid);
+        if (!idMatches(network->id, options.idFilter))
+            continue;
         networkTable.rows.push_back(compactNetworkRow(addresses.text(network->bssid),
             addresses.width, ssidText(network->ssid), ssidWidth,
             network->activity, network->groupTraffic));
     }
-    if (snapshot.unassignedGroupTraffic.broadcastFrames ||
-        snapshot.unassignedGroupTraffic.multicastFrames)
+    if (options.idFilter.empty() && (snapshot.unassignedGroupTraffic.broadcastFrames ||
+        snapshot.unassignedGroupTraffic.multicastFrames))
         networkTable.rows.push_back(compactNetworkRow("<unassigned>", addresses.width,
             "<unknown>", ssidWidth, {}, snapshot.unassignedGroupTraffic));
     {
@@ -563,6 +652,8 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
             latestLinks[link.station] = &link;
     }
     for (const auto* device : latestFirst(snapshot.stations)) {
+        if (!idMatches(device->id, options.idFilter))
+            continue;
         std::string bssid = "-";
         const auto link = latestLinks.find(device->mac);
         if (link != latestLinks.end())
@@ -593,6 +684,8 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
         communicationTable.header = header.str();
     }
     for (const auto* communication : latestFirst(snapshot.communications)) {
+        if (!communicationMatches(*communication, addresses, options.idFilter))
+            continue;
         std::ostringstream row;
         row << std::left << std::setw(addresses.width) << addresses.text(communication->endpointA) << ' '
             << std::setw(addresses.width) << addresses.text(communication->endpointB) << ' ' << std::right
@@ -605,7 +698,9 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
         communicationTable.rows.push_back(row.str());
     }
 
-    const size_t diagnosticCount = std::min<size_t>(2, options.recentFrames.size());
+    const auto recentFrames = matchingRecentFrames(options.recentFrames, addresses,
+                                                   options.idFilter);
+    const size_t diagnosticCount = std::min<size_t>(2, recentFrames.size());
     const size_t fixedLines = 13 + (diagnosticCount ? diagnosticCount + 1 : 0);
     const size_t maximumLines = options.rows - 1;
     const size_t rowBudget = maximumLines > fixedLines ? maximumLines - fixedLines : 3;
@@ -636,7 +731,9 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
         std::to_string(snapshot.rejectedCaptures) + " rejected");
     lines.push_back(captureTypeLine(snapshot));
     lines.push_back(mappedFrameLine(snapshot));
-    lines.push_back(captureStatus + (hopping ? " | sampled channel activity" : ""));
+    const auto activityStatus = captureStatus + (hopping ? " | sampled channel activity" : "");
+    lines.push_back(options.idFilter.empty() && !options.editingIdFilter ? activityStatus :
+        filterStatus(options.idFilter, options.editingIdFilter) + " | " + activityStatus);
     appendTable(lines, networkTable, options.page);
     appendTable(lines, deviceTable, options.page);
     appendTable(lines, communicationTable, options.page);
@@ -648,11 +745,11 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
     lines.push_back(rejected);
     if (diagnosticCount) {
         lines.push_back("Recent frames:");
-        lines.insert(lines.end(), options.recentFrames.end() - diagnosticCount,
-                     options.recentFrames.end());
+        lines.insert(lines.end(), recentFrames.end() - diagnosticCount, recentFrames.end());
     }
-    lines.push_back("Page " + std::to_string(options.page + 1) +
-                    " | Up: A->B, Down: B->A | n/p: pages | r: latest | q: stop");
+    lines.push_back("Page " + std::to_string(options.page + 1) + (options.editingIdFilter
+        ? " | type ID | Backspace: erase | Enter: keep | Esc: clear"
+        : " | Up:A->B Down:B->A | n/p:pages r:latest | /:filter Esc:clear q:stop"));
     if (lines.size() > maximumLines)
         lines.resize(maximumLines);
     return lines;
@@ -674,13 +771,15 @@ std::string renderStatisticsScreen(const NetworkSnapshot& snapshot, NetworkTimeP
             result += boundedText(lines[i], options.columns - 1);
         }
     } else {
-        result += printableText(renderNetworkMap(snapshot, now, ifname, captureStatus, hopping), true);
-        const size_t diagnosticCount = std::min<size_t>(2, options.recentFrames.size());
+        result += printableText(networkMapText(snapshot, now, ifname, captureStatus, hopping,
+                                               options.idFilter, options.editingIdFilter), true);
+        const auto recentFrames = matchingRecentFrames(options.recentFrames,
+                                                       AddressLabels(snapshot), options.idFilter);
+        const size_t diagnosticCount = std::min<size_t>(2, recentFrames.size());
         if (diagnosticCount) {
             result += "Recent frames:\n";
-            for (size_t i = options.recentFrames.size() - diagnosticCount;
-                 i < options.recentFrames.size(); ++i)
-                result += printableText(options.recentFrames[i]) + '\n';
+            for (size_t i = recentFrames.size() - diagnosticCount; i < recentFrames.size(); ++i)
+                result += printableText(recentFrames[i]) + '\n';
         }
     }
     return result;

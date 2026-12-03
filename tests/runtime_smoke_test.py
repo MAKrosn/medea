@@ -17,7 +17,9 @@ from pathlib import Path
 CLEAR = "\x1b[3J\x1b[2J\x1b[H"
 AP = "02:00:00:00:00:01"
 CLIENT = "02:00:00:00:01:01"
-ID_TOKEN = r"[0-9A-Z]{1,10}"
+AP_ID = "AgAAAAAB"
+CLIENT_ID = "AgAAAAEB"
+ID_TOKEN = r"[A-Za-z0-9+/]{8}"
 
 
 def require(condition, message):
@@ -131,23 +133,87 @@ def run_terminal(binary, environment):
                                stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     output = bytearray()
 
-    def drain(seconds):
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            ready, _, _ = select.select([master], [], [], max(0, end - time.monotonic()))
-            if not ready:
-                break
+    def wait_screen(predicate, description, after=0, timeout=0.9):
+        deadline = time.monotonic() + timeout
+        while True:
+            fresh = output[after:].decode().replace("\r\n", "\n")
+            if CLEAR in fresh:
+                require(fresh.startswith(CLEAR), "every redraw must start by clearing the terminal")
+                screen = fresh.rsplit(CLEAR, 1)[1]
+                if (re.search(r"\nPage \d+ \|", screen) and
+                        screen.endswith(("q:stop", "Esc: clear")) and predicate(screen)):
+                    require("\x1b" not in screen, "statistics body must not contain terminal commands")
+                    return screen
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "no immediate redraw for " + description + ": " + fresh)
+            ready, _, _ = select.select([master], [], [], remaining)
+            require(ready, "no immediate redraw for " + description)
             output.extend(os.read(master, 65536))
 
+    def press(keys, predicate, description):
+        after = len(output)
+        os.write(master, keys)
+        return wait_screen(predicate, description, after)
+
+    def query_is(query, editing=True):
+        label = "ID filter: " + (query or "<all>") + (" (editing)" if editing else "")
+        return lambda screen: any(line == label or line.startswith(label + " |")
+                                  for line in screen.splitlines())
+
+    def client_only(screen):
+        networks = screen.split("Networks:", 1)[1].split("Devices:", 1)[0]
+        devices = screen.split("Devices:", 1)[1].split("Communications:", 1)[0]
+        communications = screen.split("Communications:", 1)[1].split("Unparsed captures:", 1)[0]
+        require(AP not in networks, "client ID filter must hide nonmatching AP network rows")
+        require(any(line.startswith(CLIENT + " [" + CLIENT_ID + "]")
+                    for line in devices.splitlines()) and
+                not any(line.startswith(AP) for line in devices.splitlines()),
+                "client ID filter must show only the matching device")
+        require(AP in communications and CLIENT in communications,
+                "client ID filter must preserve both endpoints of its communication")
+
+    def no_matches(screen):
+        tables = screen.split("Unparsed captures:", 1)[0].split("Networks:", 1)[1]
+        require(AP not in tables and CLIENT not in tables,
+                "unmatched ID filter must hide network, device, and communication rows")
+
     try:
-        drain(1.3)
-        os.write(master, b"n")
-        drain(0.25)
-        os.write(master, b"p")
-        drain(0.25)
+        wait_screen(lambda screen: "3 received, 3 decoded" in screen,
+                    "initial capture statistics", timeout=3)
+        press(b"n", lambda screen: "Page 2 |" in screen, "next page")
+        press(b"p", lambda screen: "Page 1 |" in screen, "previous page")
+        press(b"/", query_is(""), "entering ID filter")
+        query = ""
+        for character in CLIENT_ID[-2:]:
+            query += character
+            client_only(press(character.encode(), query_is(query), "partial ID " + query))
+        client_only(press(b"\r", query_is(query, editing=False), "keeping partial ID"))
+        press(b"\x1b", lambda screen: "ID filter:" not in screen, "clearing saved ID filter")
+        press(b"/", query_is(""), "editing full ID")
+        query = ""
+        for character in CLIENT_ID:
+            query += character
+            filtered = press(character.encode(), query_is(query), "full ID character " + query)
+        client_only(filtered)
+        query = query[:-1]
+        client_only(press(b"\x7f", query_is(query), "backspace in ID filter"))
+        no_matches(press(b"\x1b[AZ", query_is(query + "Z"), "arrow key followed by unmatched ID"))
+        client_only(press(b"\x08", query_is(query), "restoring ID match with backspace"))
+        press(b"\x1b", lambda screen: "ID filter:" not in screen, "clearing edited ID filter")
+        press(b"/", query_is(""), "editing command characters")
+        query = ""
+        for character in "nprq+/":
+            query += character
+            no_matches(press(character.encode(), query_is(query), "literal filter character " + character))
+            require(process.poll() is None, "editing q must not quit the CLI")
+        press(b"\x1b", lambda screen: "ID filter:" not in screen, "restoring all rows")
+        press(b"A", query_is("A"), "starting filter by typing an ID")
+        final = press(b"\x1b", lambda screen: "ID filter:" not in screen, "clearing typed ID")
+        require(AP in final and CLIENT in final, "Escape must restore unfiltered rows immediately")
         os.write(master, b"q")
         process.wait(timeout=5)
-        drain(0.1)
+        while select.select([master], [], [], 0)[0]:
+            output.extend(os.read(master, 65536))
         require(process.returncode == 0, "terminal CLI did not exit cleanly")
         require(termios.tcgetattr(slave) == original, "terminal input settings were not restored")
         decoded = output.decode().replace("\r\n", "\n")
@@ -189,6 +255,8 @@ esac
             command.chmod(0o755)
         environment = dict(os.environ, LD_PRELOAD=shim, PATH=directory)
         identities = run_pipe(binary, environment, False)
+        require(identities == {AP: AP_ID, CLIENT: CLIENT_ID},
+                "device IDs must use canonical eight-character standard base64")
         for frames, hopping, header_only in ((True, False, False),
                                              (False, True, False),
                                              (True, False, True)):
@@ -196,7 +264,7 @@ esac
                     "device and access point IDs must remain stable across CLI runs")
         require(run_terminal(binary, environment) == identities,
                 "terminal IDs must match earlier CLI runs")
-    print("passed: real CLI refresh, devices, communications, header recovery, frame counts, paging, and terminal restoration")
+    print("passed: real CLI refresh, stable IDs, live ID filtering, paging, capture counts, and terminal restoration")
 
 
 if __name__ == "__main__":

@@ -45,13 +45,19 @@ restore managed mode. Restoration failures are reported.
 
 ## Read the map
 
-The display clears the terminal and refreshes every second, including when capture
-is silent. Every refresh clears the screen and scrollback and returns the cursor
-to the top. Interactive output fits the current terminal width and height, with
+The display redraws on new captures and input, and refreshes every second when
+capture is silent. Capture bursts share a redraw within 100 milliseconds; input
+redraws immediately. Every redraw clears the screen and scrollback and returns the
+cursor to the top. Interactive output fits the current terminal width and height, with
 separate Networks, Devices, and Communications tables visible together. Longer
 tables are paginated, with the latest observations first: press `n` or `p` for
-pages, `r` to return to the latest page, and `q` or Ctrl+C to stop. Page headings
-show the displayed range and total records. Resizing takes effect on the next
+pages, `r` to return to the latest page, and `q` or Ctrl+C to stop. Press `/` to edit
+an ID filter: results update as you type a partial or full ID. Matching is
+case-sensitive. Backspace removes a character, Enter keeps the filter and returns
+to navigation, and Esc clears it. While editing, `n`, `p`, `r`, `q`, `+`, and `/`
+are ID characters. Networks and devices match their own IDs; communications match
+either endpoint or their observed BSSID IDs. Capture totals still include all
+traffic. Page headings show the displayed range and total records. Resizing takes effect on the next
 refresh. Redirected output retains the full report and clear sequences.
 In automatic mode, the heading shows the current
 capture frequency, scan frequency count, and dwell time. Network records
@@ -65,10 +71,11 @@ the subset decoded from headers only. Rejection reasons appear on the live
 screen. An empty Devices table reports when only group traffic was decoded or
 when no usable unicast headers were received.
 Each device and access point has a generated ID displayed in square brackets
-after its MAC address, for example `02:00:00:00:00:01 [S27TO3CX]`. IDs encode the
-full 48-bit MAC address in uppercase base 36, so they are unique per MAC and stay
-the same across restarts, discovery order, and changes in device/AP role. The same
-ID appears throughout the tables and frame details.
+after its MAC address, for example `02:00:00:00:00:01 [AgAAAAAB]`. IDs encode the
+full 48-bit MAC address as eight standard base64 characters without padding, so
+they are unique per MAC and stay the same across restarts, discovery order, and
+changes in device/AP role. The same ID appears throughout the tables and frame
+details.
 The compact screen shows network activity and broadcast/multicast frame counts,
 device transmit/receive totals, and communication frame counts in each direction.
 It includes the latest BSSID and communication byte counts when the terminal is

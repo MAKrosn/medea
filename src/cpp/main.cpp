@@ -65,11 +65,15 @@ private:
 };
 
 static StatisticsScreenOptions screenOptions(size_t page,
-                                             const std::deque<std::string>& frames)
+                                             const std::deque<std::string>& frames,
+                                             const std::string& idFilter,
+                                             bool editingIdFilter)
 {
     StatisticsScreenOptions options;
     options.page = page;
     options.recentFrames.assign(frames.begin(), frames.end());
+    options.idFilter = idFilter;
+    options.editingIdFilter = editingIdFilter;
     if (isatty(STDOUT_FILENO)) {
         winsize dimensions{};
         const bool known = ioctl(STDOUT_FILENO, TIOCGWINSZ, &dimensions) == 0;
@@ -77,6 +81,12 @@ static StatisticsScreenOptions screenOptions(size_t page,
         options.rows = known && dimensions.ws_row ? dimensions.ws_row : 24;
     }
     return options;
+}
+
+static bool isIdCharacter(char key)
+{
+    return (key >= 'A' && key <= 'Z') || (key >= 'a' && key <= 'z') ||
+           (key >= '0' && key <= '9') || key == '+' || key == '/';
 }
 
 
@@ -273,12 +283,13 @@ static void printNetworkMap(const NetworkSnapshot &snapshot,
 static void usage(const char *program)
 {
     fprintf(stderr, "usage: %s <interface> [channel] [--frames] [--dwell-ms <milliseconds>]\n"
-                    "  Live network map refreshes every second.\n"
+                    "  Live network map redraws on capture/input and refreshes each idle second.\n"
                     "  Without a channel, hop across all enabled frequencies supported by the adapter.\n"
                     "  A channel argument selects fixed-channel capture.\n"
                     "  --dwell-ms sets each channel visit (50-60000 ms, default 250); hopping only.\n"
                     "  --frames adds recent captured frame details below the statistics.\n"
-                    "  Terminal keys: n/p pages, r latest, q quit.\n", program);
+                    "  Terminal keys: n/p pages, r latest, q quit.\n"
+                    "  / edits a live, case-sensitive ID filter; Backspace edits, Enter keeps, Esc clears.\n", program);
 }
 
 int main(int argc, char **argv)
@@ -384,6 +395,7 @@ int main(int argc, char **argv)
     }
 
 
+    std::string captureNotice;
     const auto captureStatus = [&]() {
         if (!hopper)
             return std::string("fixed channel ") + std::to_string(channel);
@@ -394,6 +406,8 @@ int main(int argc, char **argv)
                 " / " + std::to_string(current->frequencyMhz) + " MHz";
         if (!hopper->rejectedFrequencies().empty())
             status += ", " + std::to_string(hopper->rejectedFrequencies().size()) + " rejected";
+        if (!captureNotice.empty())
+            status += " | " + captureNotice;
         return status;
     };
     bool tuned = false;
@@ -404,7 +418,7 @@ int main(int argc, char **argv)
             tuned = true;
             return true;
         }
-        fprintf(stderr, "skipping %u MHz: adapter rejected tuning\n", static_cast<unsigned>(frequency));
+        captureNotice = "skipping " + std::to_string(frequency) + " MHz: adapter rejected tuning";
         return false;
     };
 
@@ -412,8 +426,19 @@ int main(int argc, char **argv)
     TerminalInput terminalInput;
     bool inputOpen = terminalInput.active();
     size_t page = 0;
+    std::string idFilter;
+    bool editingIdFilter = false;
     std::deque<std::string> recentFrames;
     auto nextRefresh = NetworkMapModule::Clock::now();
+    enum class EscapeInput { None, Pending, Sequence };
+    EscapeInput escapeInput = EscapeInput::None;
+    auto escapeDeadline = nextRefresh;
+    const auto clearIdFilter = [&]() {
+        idFilter.clear();
+        editingIdFilter = false;
+        page = 0;
+        nextRefresh = NetworkMapModule::Clock::now();
+    };
     std::vector<uint8_t> buf(65536);
     int result = 0;
     if (hopper) {
@@ -438,10 +463,15 @@ int main(int argc, char **argv)
                 hopper->restartDwell(NetworkMapModule::Clock::now());
         }
         const auto now = NetworkMapModule::Clock::now();
+        if (escapeInput == EscapeInput::Pending && now >= escapeDeadline) {
+            escapeInput = EscapeInput::None;
+            clearIdFilter();
+        }
         if (now >= nextRefresh) {
             networkMap.tick(now);
             printNetworkMap(networkMap.snapshot(), now, ifname, captureStatus(),
-                            hopper.has_value(), screenOptions(page, recentFrames));
+                            hopper.has_value(),
+                            screenOptions(page, recentFrames, idFilter, editingIdFilter));
             nextRefresh = now + std::chrono::seconds(1);
         }
 
@@ -452,6 +482,10 @@ int main(int argc, char **argv)
                      std::chrono::ceil<std::chrono::milliseconds>(nextRefresh - beforePoll)));
         if (hopper)
             timeout = std::min(timeout, hopper->timeUntilHop(beforePoll));
+        if (escapeInput == EscapeInput::Pending)
+            timeout = std::min(timeout,
+                std::max(std::chrono::milliseconds::zero(),
+                    std::chrono::ceil<std::chrono::milliseconds>(escapeDeadline - beforePoll)));
         const int ready = poll(descriptors, inputOpen ? 2 : 1,
                                static_cast<int>(timeout.count()));
         if (ready < 0) {
@@ -465,6 +499,42 @@ int main(int argc, char **argv)
             char keys[32];
             const ssize_t count = read(STDIN_FILENO, keys, sizeof(keys));
             for (ssize_t index = 0; index < count; ++index) {
+                const char key = keys[index];
+                if (escapeInput == EscapeInput::Pending) {
+                    if (key == '[' || key == 'O') {
+                        escapeInput = EscapeInput::Sequence;
+                        continue;
+                    }
+                    escapeInput = EscapeInput::None;
+                    clearIdFilter();
+                } else if (escapeInput == EscapeInput::Sequence) {
+                    if (key >= 0x40 && key <= 0x7e)
+                        escapeInput = EscapeInput::None;
+                    continue;
+                }
+                if (key == '\033') {
+                    // Allow arrow/function sequences to arrive over split reads;
+                    // a standalone Escape clears the filter after this brief wait.
+                    escapeInput = EscapeInput::Pending;
+                    escapeDeadline = NetworkMapModule::Clock::now() + std::chrono::milliseconds(25);
+                    continue;
+                }
+                if (editingIdFilter) {
+                    if (key == '\n' || key == '\r') {
+                        editingIdFilter = false;
+                    } else if (key == '\177' || key == '\b') {
+                        if (!idFilter.empty())
+                            idFilter.pop_back();
+                    } else if (isIdCharacter(key)) {
+                        if (idFilter.size() < 8)
+                            idFilter.push_back(key);
+                    } else {
+                        continue;
+                    }
+                    page = 0;
+                    nextRefresh = NetworkMapModule::Clock::now();
+                    continue;
+                }
                 switch (keys[index]) {
                 case 'n':
                     page = page == std::numeric_limits<size_t>::max() ? 0 : page + 1;
@@ -474,7 +544,14 @@ int main(int argc, char **argv)
                     break;
                 case 'r': page = 0; break;
                 case 'q': isRunning = 0; break;
-                default: continue;
+                case '/': editingIdFilter = true; break;
+                default:
+                    if (!isIdCharacter(keys[index]))
+                        continue;
+                    idFilter.assign(1, keys[index]);
+                    editingIdFilter = true;
+                    page = 0;
+                    break;
                 }
                 nextRefresh = NetworkMapModule::Clock::now();
             }
@@ -507,6 +584,9 @@ int main(int argc, char **argv)
                     recentFrames.pop_front();
             }
         }
+        // Coalesce capture bursts while keeping keyboard redraws immediate.
+        nextRefresh = std::min(nextRefresh,
+            NetworkMapModule::Clock::now() + std::chrono::milliseconds(100));
     }
 
     close(sock);

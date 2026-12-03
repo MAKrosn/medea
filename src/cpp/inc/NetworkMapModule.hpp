@@ -226,7 +226,7 @@ private:
     void recordCommunication(const Frame& frame, TimePoint now);
     void observeFrame(const Frame& frame, TimePoint now, bool countType);
 
-    // Full MAC addresses encoded in base36 stay stable across runs and roles.
+    // Full MAC addresses encoded in base64 stay stable across runs and roles.
     std::map<MacAddress, std::string> identityIds_;
     std::map<MacAddress, NetworkState> networks_;
     std::map<MacAddress, StationInfo> stations_;
