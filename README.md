@@ -1,3 +1,8 @@
+# BEWARE HIS REPO IS CURRENTLY HIGHLY EXPERIMENTAL PROOF OF CONCEPT.
+# ASSUME NOTHIMG IS SAFE AS IT CONTAINS HIGH CONCENTRATION OF VIBE CODED LINES
+# I DO NOT TAKE RESPONSIBILITY FOR UNETHICAL USE
+
+
 # Medea network map
 
 Medea passively maps observed Wi-Fi networks and their devices, with live captured
@@ -20,12 +25,47 @@ or root privileges.
 ## Run
 
 ```sh
-sudo ./build/medea <interface> [channel] [--frames] [--dwell-ms <milliseconds>]
+sudo ./build/medea <interface> [channel] [--frames] [--graph] [--dwell-ms <milliseconds>]
 sudo ./build/medea wlan0
 sudo ./build/medea wlan0 6
 sudo ./build/medea wlan0 --dwell-ms 500
 sudo ./build/medea wlan0 --frames
+sudo ./build/medea wlan0 --graph
 ```
+
+## Graphical device map
+
+Run the capture and the local browser viewer from the repository root.
+The viewer requires Python 3 and uses its standard library.
+
+```sh
+./tools/run_device_graph.sh wlan0
+./tools/run_device_graph.sh wlan0 6
+```
+
+Open `http://127.0.0.1:8765/`. The graph shows observed devices, including
+access points seen in beacons and devices heard sending broadcast or multicast
+frames. It updates about once a second.
+Observed links stay visible for the capture session. Dashed links show pairs
+with no recent traffic. The graph labels APs with their SSIDs when known.
+The frame counts
+at the bottom show whether the adapter is receiving frames and whether Medea
+can decode them. Shorter target distances and
+brighter links represent more captured data bytes per second over a roughly
+five-second window. The layout balances these distances across shared devices,
+so select a link in **Recent and idle links** for its measured rate and endpoint MACs.
+Links with management or control traffic can show frames per second with zero
+data bytes. Only exchanges with two known radio endpoints get links. Established
+encrypted exchanges appear using the visible 802.11 headers, with no need to
+capture the association or decrypt payloads. Rates measure captured 802.11
+data-frame bytes, including headers and retries.
+
+Pass the access point's channel after the interface for continuous capture on
+that channel. Medea can only show devices whose frames the adapter receives.
+In hopping mode, the graph shows the traffic sampled during channel visits.
+Press Ctrl+C in the terminal to stop capture and the viewer.
+
+## Capture options
 
 The interface switches to monitor mode. By default, Medea discovers the interface's
 wireless PHY and visits all enabled frequencies reported by `iw` for that PHY.
@@ -59,6 +99,16 @@ are ID characters. Networks and devices match their own IDs; communications matc
 either endpoint or their observed BSSID IDs. Capture totals still include all
 traffic. Page headings show the displayed range and total records. Resizing takes effect on the next
 refresh. Redirected output retains the full report and clear sequences.
+
+Press `g` to switch between the tables and the live device graph, or launch with
+`--graph`. The graph groups observed unicast exchanges by endpoint, using the
+access point as the hub when the capture identifies one. Each branch shows a
+peer, the observed direction, and cumulative frame counts sent and received
+by the hub. An `Unknown peer` branch represents receiver-only control traffic.
+Older links are marked `stale`. Use `n` and `p` to browse hubs and their peers.
+The same ID filter works in the graph and can bring a matching device to the
+hub position. Press `/` before typing an ID containing `g`.
+
 In automatic mode, the heading shows the current
 capture frequency, scan frequency count, and dwell time. Network records
 accumulate across all visited frequencies.

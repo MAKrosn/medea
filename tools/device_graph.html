@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Medea · Live device map</title>
+<style>
+:root { color-scheme: dark; font-family: system-ui, sans-serif; color: #e8f4fa; background: #101a23; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100dvh; display: grid; grid-template-rows: auto 1fr auto; }
+header, footer { padding: 18px clamp(16px, 4vw, 48px); background: #101a23; }
+header { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+h1 { margin: 0; font-size: clamp(20px, 3vw, 30px); letter-spacing: -.035em; }
+#status, footer { color: #afc5d2; font-size: 13px; }
+#status[data-live="true"] { color: #75e1ba; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) min(30vw, 330px); min-height: 68vh; border-block: 1px solid #293d4b; }
+#stage { position: relative; background: radial-gradient(ellipse at center, #172b39, #0b151e 80%); min-height: 420px; }
+canvas { position: absolute; width: 100%; height: 100%; touch-action: none; }
+canvas:active { cursor: grabbing; }
+#empty { position: absolute; inset: auto 16px 16px; text-align: center; color: #afc5d2; pointer-events: none; }
+aside { padding: 20px; border-left: 1px solid #293d4b; min-width: 0; }
+h2 { margin: 0 0 12px; font-size: 14px; }
+#links { display: grid; gap: 6px; }
+button { text-align: left; color: inherit; background: #172936; border: 1px solid #293d4b; border-radius: 6px; padding: 10px; cursor: pointer; }
+button:hover, button[aria-pressed="true"] { border-color: #75e1ba; }
+button span, #detail { display: block; color: #afc5d2; font-size: 12px; margin-top: 6px; overflow-wrap: anywhere; }
+#detail { line-height: 1.65; }
+footer { display: flex; flex-wrap: wrap; gap: 8px 22px; }
+.ap { color: #ffce83; } .device { color: #73d6f5; }
+@media (max-width: 690px) {
+    main { grid-template-columns: 1fr; }
+    #stage { min-height: 58vh; }
+    aside { border-left: 0; border-top: 1px solid #293d4b; }
+}
+</style>
+</head>
+<body>
+<header><h1>Medea · Live device map</h1><div id="status" role="status">Waiting for capture</div></header>
+<main>
+    <div id="stage">
+        <canvas aria-label="Live graph of wireless devices"></canvas>
+        <div id="empty">Waiting for exchanges between devices</div>
+    </div>
+    <aside><h2>Recent and idle links</h2><div id="links"></div><p id="detail" aria-live="polite"></p></aside>
+</main>
+<footer><span id="capture"></span><span class="ap">◆ Access point</span><span class="device">● Device</span>
+    <span>Shorter, brighter links indicate more captured data over about 5 seconds.</span>
+    <span>Dashed links are idle.</span>
+    <span>Drag devices to explore.</span>
+</footer>
+<script>
+"use strict";
+const canvas = document.querySelector("canvas");
+const context = canvas.getContext("2d");
+const status = document.querySelector("#status");
+const empty = document.querySelector("#empty");
+const linkList = document.querySelector("#links");
+const detail = document.querySelector("#detail");
+const capture = document.querySelector("#capture");
+const nodes = new Map();
+let width = 0, height = 0, scale = 1;
+let edges = [], dragged = null, selected = null, previousTime = 0;
+const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
+const label = node => node.ssid || (node.name.split(" [")[1]?.slice(0, -1) ?? node.name);
+const rateText = rate => rate >= 1024
+    ? `${(rate / 1024).toFixed(1)} KiB/s`
+    : `${Math.round(rate)} B/s`;
+
+new ResizeObserver(() => {
+    const bounds = canvas.getBoundingClientRect();
+    width = bounds.width;
+    height = bounds.height;
+    scale = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    context.setTransform(scale, 0, 0, scale, 0, 0);
+}).observe(canvas);
+
+function nodeFor(name, accessPoints, neighbor) {
+    if (!nodes.has(name)) {
+        const angle = Math.random() * Math.PI * 2;
+        const centerX = neighbor?.x ?? width / 2;
+        const centerY = neighbor?.y ?? height / 2;
+        nodes.set(name, {name, x: centerX + Math.cos(angle) * 55,
+            y: centerY + Math.sin(angle) * 55, vx: 0, vy: 0, degree: 0});
+    }
+    const node = nodes.get(name);
+    node.ap = accessPoints.has(name);
+    return node;
+}
+
+function renderLinks() {
+    const focused = document.activeElement?.dataset.link;
+    const buttons = edges.slice(0, 6).map(edge => {
+        const button = document.createElement("button");
+        button.dataset.link = edge.key;
+        button.textContent = `${label(edge.a)} ↔ ${label(edge.b)}`;
+        button.setAttribute("aria-pressed", edge.key === selected);
+        const metrics = document.createElement("span");
+        metrics.textContent = edge.frames > 0
+            ? `${rateText(edge.bytes)} · ${edge.frames.toFixed(1)} frames/s` : "Idle";
+        button.append(metrics);
+        button.onclick = () => {
+            selected = edge.key === selected ? null : edge.key;
+            renderLinks();
+        };
+        return button;
+    });
+    linkList.replaceChildren(...buttons);
+    if (focused)
+        buttons.find(button => button.dataset.link === focused)?.focus({preventScroll: true});
+    const edge = edges.find(edge => edge.key === selected);
+    detail.textContent = edge ? `${edge.a.name} ↔ ${edge.b.name}` : "";
+}
+
+function update(sample) {
+    const accessPoints = new Set(sample.accessPoints);
+    const visible = new Set(sample.devices);
+    for (const node of nodes.values())
+        node.degree = 0;
+    edges = sample.links.map(link => {
+        visible.add(link.a);
+        visible.add(link.b);
+        const a = nodeFor(link.a, accessPoints, nodes.get(link.b));
+        const b = nodeFor(link.b, accessPoints, a);
+        a.degree++;
+        b.degree++;
+        const strength = clamp(Math.log1p(link.bytes / 64) / Math.log1p(65536 / 64), 0, 1);
+        return {...link, a, b, key: `${link.a}|${link.b}`, strength};
+    });
+    for (const name of visible)
+        nodeFor(name, accessPoints).ssid = sample.ssids?.[name];
+    for (const [name, node] of nodes) {
+        if (!visible.has(name)) {
+            if (dragged === node)
+                dragged = null;
+            nodes.delete(name);
+        }
+    }
+    if (!edges.some(edge => edge.key === selected))
+        selected = null;
+    status.dataset.live = sample.state === "live";
+    status.textContent = sample.state === "live"
+        ? `Live · ${nodes.size} devices · ${edges.length} links · ${edges.filter(edge => edge.frames > 0).length} active`
+        : sample.state;
+    capture.textContent = Number.isFinite(sample.received)
+        ? `${sample.received.toLocaleString()} received · ${sample.decoded.toLocaleString()} decoded · ${sample.rejected.toLocaleString()} rejected`
+        : "";
+    empty.hidden = edges.length > 0 || sample.state !== "live";
+    if (sample.received === 0)
+        empty.textContent = "The adapter has captured zero frames.";
+    else if (sample.decoded === 0)
+        empty.textContent = "Frames are arriving, but Medea has not decoded any.";
+    else if (nodes.size === 0)
+        empty.textContent = "Frames decoded. Waiting to identify a device.";
+    else
+        empty.textContent = "Devices observed. No recent pairwise exchanges.";
+    renderLinks();
+}
+
+async function refresh() {
+    try {
+        const response = await fetch("/sample");
+        if (!response.ok)
+            throw new Error("Sample unavailable");
+        update(await response.json());
+    } catch {
+        update({state: "Viewer disconnected", links: [], accessPoints: []});
+    } finally {
+        setTimeout(refresh, 800);
+    }
+}
+
+function positionNodes(step) {
+    const list = [...nodes.values()];
+    const spacing = clamp(Math.min(width, height) * 0.45, 70, 260);
+    for (let i = 0; i < list.length; i++) {
+        const a = list[i];
+        for (let j = i + 1; j < list.length; j++) {
+            const b = list[j];
+            const dx = b.x - a.x || 0.01;
+            const dy = b.y - a.y;
+            const distance = Math.max(12, Math.hypot(dx, dy));
+            const force = 2800 / (distance * distance);
+            a.vx -= dx / distance * force;
+            a.vy -= dy / distance * force;
+            b.vx += dx / distance * force;
+            b.vy += dy / distance * force;
+        }
+    }
+    for (const edge of edges) {
+        const {a, b, strength} = edge;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const distance = Math.max(1, Math.hypot(dx, dy));
+        const target = 42 + (spacing - 42) * (1 - strength);
+        const force = (distance - target) * 0.045;
+        a.vx += dx / distance * force;
+        a.vy += dy / distance * force;
+        b.vx -= dx / distance * force;
+        b.vy -= dy / distance * force;
+    }
+    for (const node of list) {
+        if (node !== dragged) {
+            node.vx = (node.vx + (width / 2 - node.x) * .003) * .8;
+            node.vy = (node.vy + (height / 2 - node.y) * .003) * .8;
+            node.x = clamp(node.x + clamp(node.vx, -18, 18) * step, 22, Math.max(22, width - 22));
+            node.y = clamp(node.y + clamp(node.vy, -18, 18) * step, 22, Math.max(22, height - 28));
+        }
+    }
+}
+
+function draw(time) {
+    const step = clamp((time - previousTime) / 16.7, 0, 2);
+    previousTime = time;
+    positionNodes(step);
+    context.clearRect(0, 0, width, height);
+    for (const {key, a, b, strength, frames} of edges) {
+        context.beginPath();
+        context.moveTo(a.x, a.y);
+        context.lineTo(b.x, b.y);
+        context.strokeStyle = key === selected ? "#dbfff0" : frames > 0
+            ? `rgba(104, 223, 186, ${.35 + strength * .6})` : "#536c7d";
+        context.setLineDash(frames > 0 ? [] : [4, 5]);
+        context.lineWidth = 1 + strength * 4 + (key === selected ? 2 : 0);
+        context.stroke();
+    }
+    context.setLineDash([]);
+    context.font = "11px system-ui";
+    context.textAlign = "center";
+    for (const node of nodes.values()) {
+        context.globalAlpha = node.degree ? 1 : .65;
+        context.fillStyle = node.ap ? "#ffce83" : "#73d6f5";
+        context.beginPath();
+        if (node.ap) {
+            context.moveTo(node.x, node.y - 9);
+            context.lineTo(node.x + 9, node.y);
+            context.lineTo(node.x, node.y + 9);
+            context.lineTo(node.x - 9, node.y);
+        } else {
+            context.arc(node.x, node.y, 6, 0, Math.PI * 2);
+        }
+        context.fill();
+        context.strokeStyle = "#101a23";
+        context.lineWidth = 3;
+        const text = label(node);
+        context.strokeText(text, node.x, node.y + 21);
+        context.fillText(text, node.x, node.y + 21);
+    }
+    context.globalAlpha = 1;
+    requestAnimationFrame(draw);
+}
+
+canvas.addEventListener("pointerdown", event => {
+    const x = event.offsetX, y = event.offsetY;
+    dragged = [...nodes.values()].reverse().find(node => Math.hypot(node.x - x, node.y - y) < 14);
+    if (dragged)
+        canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener("pointermove", event => {
+    if (dragged) {
+        dragged.x = event.offsetX;
+        dragged.y = event.offsetY;
+        dragged.vx = dragged.vy = 0;
+    }
+});
+canvas.addEventListener("lostpointercapture", () => { dragged = null; });
+requestAnimationFrame(draw);
+refresh();
+</script>
+</body>
+</html>

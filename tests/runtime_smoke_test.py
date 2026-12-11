@@ -1,5 +1,6 @@
 """Exercise the real CLI with a private synthetic socket, never Wi-Fi hardware."""
 import fcntl
+import json
 import os
 import pty
 import re
@@ -31,7 +32,8 @@ def check_identity_ids(screens):
     identities = {}
     appearances = {AP: 0, CLIENT: 0}
     for screen in screens:
-        tables = screen.split("Unparsed captures:", 1)[0].split("Networks:", 1)[-1]
+        tables = screen.split("Recent frames:", 1)[0]
+        tables = tables.split("Unparsed captures:", 1)[0].split("Networks:", 1)[-1]
         for mac in (AP, CLIENT):
             matches = list(re.finditer(re.escape(mac), tables))
             appearances[mac] += bool(matches)
@@ -90,11 +92,12 @@ def check_output(output, frames, header_only=False):
     return identities
 
 
-def run_pipe(binary, environment, frames, hopping=False, header_only=False):
+def run_pipe(binary, environment, frames, hopping=False, header_only=False, graph=False):
     if header_only:
         environment = dict(environment, MEDEA_TEST_HEADER_ONLY="1")
     args = [binary, "medea-test0"] + ([] if hopping else ["6"])
     args += ["--frames"] if frames else []
+    args += ["--graph"] if graph else []
     process = subprocess.Popen(args, env=environment, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
@@ -108,13 +111,20 @@ def run_pipe(binary, environment, frames, hopping=False, header_only=False):
             if not chunk:
                 break
             captured.extend(chunk)
-            if captured.count(CLEAR.encode()) >= 3 and b"3 received, 3 decoded" in captured:
+            expected = b" | 1 / 1" if graph else b"3 received, 3 decoded"
+            if captured.count(CLEAR.encode()) >= 3 and expected in captured:
                 break
         process.send_signal(signal.SIGINT)
         stdout, stderr = process.communicate(timeout=5)
         require(process.returncode == 0, "CLI failed: " + stderr.decode(errors="replace"))
         require(not stderr, "unexpected runtime errors: " + stderr.decode(errors="replace"))
         decoded = (captured + stdout).decode()
+        if graph:
+            screens = decoded.split(CLEAR)[1:]
+            require(len(screens) >= 2 and all(screen.startswith("Device graph") for screen in screens)
+                    and " | 1 / 1" in screens[-1],
+                    "--graph must start the live graph with the captured bidirectional link")
+            return check_identity_ids(screens)
         identities = check_output(decoded, frames, header_only)
         if hopping:
             require("hopping 2 frequencies" in decoded, "automatic channel discovery did not run")
@@ -140,8 +150,11 @@ def run_terminal(binary, environment):
             if CLEAR in fresh:
                 require(fresh.startswith(CLEAR), "every redraw must start by clearing the terminal")
                 screen = fresh.rsplit(CLEAR, 1)[1]
-                if (re.search(r"\nPage \d+ \|", screen) and
-                        screen.endswith(("q:stop", "Esc: clear")) and predicate(screen)):
+                table_ready = (re.search(r"\nPage \d+ \|", screen) and
+                               screen.endswith(("q:stop", "Esc: clear")))
+                graph_ready = (screen.startswith("Device graph") and "Recent frames:" in screen
+                               and screen.endswith("| q quit"))
+                if (table_ready or graph_ready) and predicate(screen):
                     require("\x1b" not in screen, "statistics body must not contain terminal commands")
                     return screen
             remaining = deadline - time.monotonic()
@@ -180,6 +193,9 @@ def run_terminal(binary, environment):
     try:
         wait_screen(lambda screen: "3 received, 3 decoded" in screen,
                     "initial capture statistics", timeout=3)
+        press(b"g", lambda screen: screen.startswith("Device graph") and " | 1 / 1" in screen,
+              "opening the device graph")
+        press(b"g", lambda screen: "Communications:" in screen, "returning to tables")
         press(b"n", lambda screen: "Page 2 |" in screen, "next page")
         press(b"p", lambda screen: "Page 1 |" in screen, "previous page")
         press(b"/", query_is(""), "entering ID filter")
@@ -202,7 +218,7 @@ def run_terminal(binary, environment):
         press(b"\x1b", lambda screen: "ID filter:" not in screen, "clearing edited ID filter")
         press(b"/", query_is(""), "editing command characters")
         query = ""
-        for character in "nprq+/":
+        for character in "nprq+/g":
             query += character
             no_matches(press(character.encode(), query_is(query), "literal filter character " + character))
             require(process.poll() is None, "editing q must not quit the CLI")
@@ -242,6 +258,53 @@ def run_terminal(binary, environment):
         os.close(slave)
 
 
+def check_graph_stream(binary, environment):
+    with subprocess.Popen([binary, "medea-test0", "6", "--graph-stream"],
+                          env=dict(environment, MEDEA_TEST_ESTABLISHED="1"),
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as process:
+        try:
+            require(select.select([process.stdout], [], [], 3)[0], "missing graph baseline")
+            baseline = json.loads(process.stdout.readline())
+            require(baseline["links"] == [], "first sample must precede synthetic captures")
+            require(select.select([process.stdout], [], [], 3)[0], "missing graph counter sample")
+            sample = json.loads(process.stdout.readline())
+            require(sample["ms"] > baseline["ms"], "counter samples need increasing timestamps")
+            require(sample["accessPoints"] == [f"{AP} [{AP_ID}]"],
+                    "graph stream must identify the observed access point")
+            require(set(sample["devices"]) ==
+                    {f"{AP} [{AP_ID}]", f"{CLIENT} [{CLIENT_ID}]", "02:00:00:00:01:02 [AgAAAAEC]"} and
+                    (sample["received"], sample["decoded"], sample["rejected"]) == (3, 3, 0),
+                    "graph stream must export observed devices and capture counters")
+            require(sample["links"] == [[f"{CLIENT} [{CLIENT_ID}]", f"{AP} [{AP_ID}]", 2, 108]],
+                    "graph stream must show protected QoS data without a beacon or association")
+            process.stdout.close()
+            process.wait(timeout=4)
+            require(process.returncode == 0 and b"restored medea-test0" in process.stderr.read(),
+                    "closing the graph stream must restore managed mode")
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def check_beacon_only_graph_stream(binary, environment):
+    with subprocess.Popen([binary, "medea-test0", "6", "--graph-stream"],
+                          env=dict(environment, MEDEA_TEST_BEACON_ONLY="1"),
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as process:
+        try:
+            for _ in range(2):
+                require(select.select([process.stdout], [], [], 3)[0], "missing graph sample")
+                sample = json.loads(process.stdout.readline())
+            require(sample["accessPoints"] == [f"{AP} [{AP_ID}]"] and sample["links"] == [] and
+                    sample["ssidHex"] == {f"{AP} [{AP_ID}]": "6c6162"} and
+                    sample["received"] == 1 and sample["decoded"] == 1,
+                    "a captured beacon must expose its AP without requiring a paired exchange")
+        finally:
+            process.send_signal(signal.SIGINT)
+            process.communicate(timeout=4)
+
+
 def main():
     binary, shim = (str(Path(argument).resolve()) for argument in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="medea-runtime-") as directory:
@@ -264,6 +327,10 @@ esac
                     "device and access point IDs must remain stable across CLI runs")
         require(run_terminal(binary, environment) == identities,
                 "terminal IDs must match earlier CLI runs")
+        require(run_pipe(binary, environment, False, graph=True) == identities,
+                "graph IDs must match the IDs in the tables")
+        check_graph_stream(binary, environment)
+        check_beacon_only_graph_stream(binary, environment)
     print("passed: real CLI refresh, stable IDs, live ID filtering, paging, capture counts, and terminal restoration")
 
 

@@ -1124,6 +1124,45 @@ void allCaptureTypesAndHeaderRecoveryRemainVisible()
           full.find("malformed information elements") != std::string::npos,
           "full report must retain the reasons for recovering only frame headers");
 }
+void graphShowsDirectionalLinksAndPages()
+{
+    NetworkMapModule map;
+    capture(map, beacon(ap, "lab"), 0);
+    capture(map, data(1, ap, firstDevice, otherAp), 1);
+    capture(map, data(1, ap, firstDevice, otherAp), 2);
+    capture(map, data(2, firstDevice, ap, otherAp), 3);
+    capture(map, data(2, secondDevice, ap, otherAp), 4);
+    Bytes ack(10);
+    ack[0] = 0xd4;
+    address(ack, 4, ap);
+    capture(map, ack, 5);
+    const auto snapshot = map.snapshot();
+    StatisticsScreenOptions options;
+    options.showGraph = true;
+    options.columns = 80;
+    options.rows = 8;
+    const auto firstPage = boundedScreen(snapshot, options);
+    check(firstPage.find("Page 1/3") != std::string::npos &&
+          firstPage.find(" AP lab") != std::string::npos &&
+          firstPage.find("<-- Unknown peer  | 0 / 1") != std::string::npos,
+          "receiver-only exchange must have an unknown sender");
+    options.page = 1;
+    const auto secondPage = boundedScreen(snapshot, options);
+    check(secondPage.find("--> 02:00:00:00:01:02") != std::string::npos &&
+          secondPage.find(" | 1 / 0") != std::string::npos,
+          "graph pagination must retain a one-way AP transmission");
+    options.page = 2;
+    const auto thirdPage = boundedScreen(snapshot, options);
+    check(thirdPage.find("<-> 02:00:00:00:01:01") != std::string::npos &&
+          thirdPage.find(" | 1 / 2") != std::string::npos,
+          "graph must show both counts relative to the AP hub");
+    options.idFilter = *map.findIdentityId(firstDevice);
+    const auto filtered = boundedScreen(snapshot, options);
+    check(filtered.find("1 link") != std::string::npos &&
+          filtered.find("<-> 02:00:00:00:00:01") != std::string::npos &&
+          filtered.find(" | 2 / 1") != std::string::npos,
+          "filtering by client must focus the client and reverse the displayed direction");
+}
 } // namespace
 
 int main()
@@ -1151,7 +1190,8 @@ int main()
         groupOnlyCapturesExplainEmptyDeviceAndCommunicationTables();
         rejectionReasonStaysVisibleBesideEmptyTables();
         allCaptureTypesAndHeaderRecoveryRemainVisible();
-        std::cout << "22/22 network view scenarios passed\n";
+        graphShowsDirectionalLinksAndPages();
+        std::cout << "23/23 network view scenarios passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "FAIL network view: " << error.what() << '\n';

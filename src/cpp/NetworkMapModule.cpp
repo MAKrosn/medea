@@ -295,6 +295,9 @@ void NetworkMapModule::recordCommunication(const Frame& frame, TimePoint now)
         bssid.reset();
     const uint64_t capturedBytes = frame.capturedBytes ? frame.capturedBytes : bytes.size();
     if (isGroup(receiver)) {
+        if (transmitter && isIndividual(*transmitter) &&
+            groupTransmitters_.find(*transmitter) == groupTransmitters_.end())
+            groupTransmitters_.emplace(*transmitter, identityId(*transmitter));
         auto& stats = groupTraffic_[bssid];
         if (std::all_of(receiver.begin(), receiver.end(), [](uint8_t byte) { return byte == 0xff; })) {
             ++stats.broadcastFrames;
@@ -357,6 +360,8 @@ void NetworkMapModule::recordCommunication(const Frame& frame, TimePoint now)
     }
     ++info.frames;
     info.capturedBytes += capturedBytes;
+    if (type == 2)
+        info.capturedDataBytes += capturedBytes;
     if (transmitter && transmitter == endpointA) {
         ++info.uplinkFrames;
         info.uplinkBytes += capturedBytes;
@@ -751,6 +756,7 @@ void NetworkMapModule::tick(TimePoint now)
 NetworkSnapshot NetworkMapModule::snapshot() const
 {
     NetworkSnapshot result;
+    result.groupTransmitters = groupTransmitters_;
     result.observedFrames = observedFrames_;
     result.headerOnlyFrames = headerOnlyFrames_;
     result.captureTypes = captureTypes_;

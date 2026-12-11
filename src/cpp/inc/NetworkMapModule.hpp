@@ -127,6 +127,7 @@ struct CommunicationInfo {
     std::optional<uint16_t> frequencyMhz;
     uint64_t frames = 0;
     uint64_t capturedBytes = 0;
+    uint64_t capturedDataBytes = 0;
     uint64_t uplinkFrames = 0;
     uint64_t downlinkFrames = 0;
     uint64_t uplinkBytes = 0;
@@ -154,6 +155,7 @@ struct CaptureTypeStats {
 struct NetworkSnapshot {
     std::vector<NetworkInfo> networks;
     std::vector<StationInfo> stations;
+    std::map<MacAddress, std::string> groupTransmitters;
     std::vector<LinkInfo> links;
     std::vector<CommunicationInfo> communications;
     std::vector<UnparsedCaptureInfo> unparsedCaptures;
@@ -230,6 +232,7 @@ private:
     std::map<MacAddress, std::string> identityIds_;
     std::map<MacAddress, NetworkState> networks_;
     std::map<MacAddress, StationInfo> stations_;
+    std::map<MacAddress, std::string> groupTransmitters_;
     std::map<std::pair<MacAddress, MacAddress>, LinkInfo> links_;
     std::deque<ControlObservation> pendingControls_;
     using CommunicationKey = std::pair<std::optional<MacAddress>, std::optional<MacAddress>>;

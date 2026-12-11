@@ -550,6 +550,115 @@ struct CompactTable {
     size_t capacity = 1;
 };
 
+std::vector<std::string> communicationGraph(const NetworkSnapshot& snapshot,
+                                            NetworkTimePoint now,
+                                            const std::string& ifname,
+                                            const std::string& captureStatus,
+                                            const StatisticsScreenOptions& options)
+{
+    const AddressLabels addresses(snapshot);
+    std::map<MacAddress, const NetworkInfo*> accessPoints;
+    for (const auto& network : snapshot.networks) {
+        if (network.role == NetworkRole::AccessPoint)
+            accessPoints.emplace(network.bssid, &network);
+    }
+
+    struct Edge {
+        std::optional<MacAddress> peer;
+        uint64_t sent;
+        uint64_t received;
+        bool stale;
+    };
+    struct Group {
+        MacAddress focus;
+        std::vector<Edge> edges;
+    };
+    std::map<MacAddress, size_t> groupIndexes;
+    std::vector<Group> groups;
+    size_t linkCount = 0;
+    for (const auto* link : latestFirst(snapshot.communications)) {
+        if ((!link->endpointA && !link->endpointB) ||
+            !communicationMatches(*link, addresses, options.idFilter))
+            continue;
+        const bool focusA = link->endpointA && (!link->endpointB ||
+            (!options.idFilter.empty() && addresses.matches(link->endpointA, options.idFilter) &&
+             !addresses.matches(link->endpointB, options.idFilter)));
+        const auto& focus = focusA ? *link->endpointA : *link->endpointB;
+        auto [group, inserted] = groupIndexes.try_emplace(focus, groups.size());
+        if (inserted)
+            groups.push_back({focus, {}});
+        groups[group->second].edges.push_back({focusA ? link->endpointB : link->endpointA,
+            focusA ? link->uplinkFrames : link->downlinkFrames,
+            focusA ? link->downlinkFrames : link->uplinkFrames,
+            now - link->lastSeen >= NetworkMapModule::StaleAfter});
+        ++linkCount;
+    }
+
+    std::vector<std::string> lines;
+    lines.push_back("Device graph | " + ifname + " | " + std::to_string(linkCount) +
+                    (linkCount == 1 ? " link" : " links"));
+    lines.push_back(filterStatus(options.idFilter, options.editingIdFilter) + " | " + captureStatus);
+    lines.push_back("Captured frames from each hub: out / in");
+
+    const auto recentFrames = matchingRecentFrames(options.recentFrames, addresses, options.idFilter);
+    const size_t diagnosticCount = options.rows && options.rows < 11
+        ? 0 : std::min<size_t>(2, recentFrames.size());
+    if (groups.empty()) {
+        lines.push_back(options.idFilter.empty() ? "Waiting for unicast exchanges."
+                                                : "No links match ID filter.");
+    } else {
+        const bool compact = options.rows && options.columns;
+        const size_t reserved = lines.size() + 4 + (diagnosticCount ? diagnosticCount + 1 : 0);
+        const size_t capacity = compact ? (options.rows > reserved ? options.rows - reserved : 1)
+                                        : linkCount;
+        size_t pageCount = 0;
+        for (const auto& group : groups)
+            pageCount += (group.edges.size() - 1) / capacity + 1;
+        const size_t page = options.page % pageCount;
+        size_t groupPage = page;
+        if (compact)
+            lines.push_back("Page " + std::to_string(page + 1) + "/" + std::to_string(pageCount));
+
+        for (const auto& [focus, edges] : groups) {
+            const size_t groupPages = (edges.size() - 1) / capacity + 1;
+            if (compact && groupPage >= groupPages) {
+                groupPage -= groupPages;
+                continue;
+            }
+            const auto ap = accessPoints.find(focus);
+            lines.push_back("[" + addresses.text(focus) + "]" +
+                (ap == accessPoints.end() ? "" : " AP " + ssidText(ap->second->ssid)));
+            const size_t begin = compact ? groupPage * capacity : 0;
+            const size_t end = std::min(edges.size(), begin + capacity);
+            for (size_t i = begin; i < end; ++i) {
+                const auto& edge = edges[i];
+                const std::string arrow = edge.sent ? (edge.received ? "<-> " : "--> ")
+                                                    : "<-- ";
+                std::string peer = edge.peer ? addresses.text(*edge.peer) : "Unknown peer";
+                if (edge.peer && compact && options.columns < 55) {
+                    const auto id = addresses.ids.find(*edge.peer);
+                    if (id != addresses.ids.end())
+                        peer = "[" + id->second + "]";
+                }
+                lines.push_back(std::string(i + 1 == end ? "  `" : "  +") + arrow +
+                    peer + "  | " + std::to_string(edge.sent) + " / " + std::to_string(edge.received) +
+                    (edge.stale ? "  stale" : ""));
+            }
+            if (compact)
+                break;
+            lines.emplace_back();
+        }
+    }
+    if (diagnosticCount) {
+        lines.push_back("Recent frames:");
+        lines.insert(lines.end(), recentFrames.end() - diagnosticCount, recentFrames.end());
+    }
+    lines.push_back(options.editingIdFilter
+        ? "Type ID | Backspace erase | Enter keep | Esc clear"
+        : "g tables | n/p pages | r latest | / filter | q quit");
+    return lines;
+}
+
 void appendTable(std::vector<std::string>& lines, const CompactTable& table, size_t page)
 {
     if (table.rows.empty()) {
@@ -749,7 +858,7 @@ std::vector<std::string> compactStatistics(const NetworkSnapshot& snapshot,
     }
     lines.push_back("Page " + std::to_string(options.page + 1) + (options.editingIdFilter
         ? " | type ID | Backspace: erase | Enter: keep | Esc: clear"
-        : " | Up:A->B Down:B->A | n/p:pages r:latest | /:filter Esc:clear q:stop"));
+        : " | g:graph n/p:pages r:latest /:ID Esc:clear | Up:A->B Down:B->A q:stop"));
     if (lines.size() > maximumLines)
         lines.resize(maximumLines);
     return lines;
@@ -763,12 +872,17 @@ std::string renderStatisticsScreen(const NetworkSnapshot& snapshot, NetworkTimeP
                                    const StatisticsScreenOptions& options)
 {
     std::string result = "\033[3J\033[2J\033[H";
-    if (options.columns && options.rows) {
-        const auto lines = compactStatistics(snapshot, now, ifname, captureStatus, hopping, options);
-        for (size_t i = 0; i < lines.size(); ++i) {
+    const bool compact = options.columns && options.rows;
+    if (options.showGraph || compact) {
+        const auto lines = options.showGraph
+            ? communicationGraph(snapshot, now, ifname,
+                                 captureStatus + (hopping ? " | sampled channel activity" : ""), options)
+            : compactStatistics(snapshot, now, ifname, captureStatus, hopping, options);
+        const size_t count = compact ? std::min(lines.size(), options.rows - 1) : lines.size();
+        for (size_t i = 0; i < count; ++i) {
             if (i)
                 result.push_back('\n');
-            result += boundedText(lines[i], options.columns - 1);
+            result += compact ? boundedText(lines[i], options.columns - 1) : printableText(lines[i]);
         }
     } else {
         result += printableText(networkMapText(snapshot, now, ifname, captureStatus, hopping,
@@ -783,4 +897,61 @@ std::string renderStatisticsScreen(const NetworkSnapshot& snapshot, NetworkTimeP
         }
     }
     return result;
+}
+
+std::string renderGraphSample(const NetworkSnapshot& snapshot, NetworkTimePoint now)
+{
+    const AddressLabels addresses(snapshot);
+    std::ostringstream out;
+    out << "{\"ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()).count()
+        << ",\"received\":" << snapshot.receivedCaptures
+        << ",\"decoded\":" << snapshot.observedFrames
+        << ",\"rejected\":" << snapshot.rejectedCaptures
+        << ",\"accessPoints\":[";
+    const char* separator = "";
+    for (const auto& network : snapshot.networks) {
+        if (network.role != NetworkRole::AccessPoint)
+            continue;
+        out << separator << '"' << addresses.text(network.bssid) << '"';
+        separator = ",";
+    }
+    out << "],\"ssidHex\":{";
+    separator = "";
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto& network : snapshot.networks) {
+        if (network.role != NetworkRole::AccessPoint || !network.ssid || network.ssid->empty())
+            continue;
+        out << separator << '"' << addresses.text(network.bssid) << "\":\"";
+        for (const unsigned char byte : *network.ssid)
+            out << hex[byte >> 4] << hex[byte & 15];
+        out << '"';
+        separator = ",";
+    }
+    out << "},\"devices\":[";
+    separator = "";
+    std::set<MacAddress> devices;
+    for (const auto* station : latestFirst(snapshot.stations)) {
+        devices.insert(station->mac);
+        out << separator << '"' << addresses.text(station->mac) << '"';
+        separator = ",";
+    }
+    for (const auto& [mac, id] : snapshot.groupTransmitters) {
+        if (devices.insert(mac).second) {
+            out << separator << '"' << macText(mac) << " [" << id << "]\"";
+            separator = ",";
+        }
+    }
+    out << "],\"links\":[";
+    separator = "";
+    for (const auto& link : snapshot.communications) {
+        if (!link.endpointA || !link.endpointB || link.endpointA == link.endpointB)
+            continue;
+        out << separator << "[\"" << addresses.text(*link.endpointA) << "\",\""
+            << addresses.text(*link.endpointB) << "\"," << link.frames << ','
+            << link.capturedDataBytes << ']';
+        separator = ",";
+    }
+    out << "]}\n";
+    return out.str();
 }

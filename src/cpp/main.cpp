@@ -1,6 +1,6 @@
 // Puts a WLAN interface into monitor mode and passively maps observed networks.
 // Requires root (CAP_NET_ADMIN + CAP_NET_RAW) and the `ip` and `iw` tools.
-// Usage: medea <interface> [channel] [--frames] [--dwell-ms <milliseconds>]
+// Usage: medea <interface> [channel] [--frames] [--graph | --graph-stream] [--dwell-ms <milliseconds>]
 #include <arpa/inet.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
@@ -39,9 +39,9 @@ static void onSignal(int) { isRunning = 0; }
 
 class TerminalInput {
 public:
-    TerminalInput()
+    explicit TerminalInput(bool enabled)
     {
-        if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) ||
+        if (!enabled || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) ||
             tcgetattr(STDIN_FILENO, &original_) != 0)
             return;
         auto input = original_;
@@ -67,13 +67,14 @@ private:
 static StatisticsScreenOptions screenOptions(size_t page,
                                              const std::deque<std::string>& frames,
                                              const std::string& idFilter,
-                                             bool editingIdFilter)
+                                             bool editingIdFilter, bool showGraph)
 {
     StatisticsScreenOptions options;
     options.page = page;
     options.recentFrames.assign(frames.begin(), frames.end());
     options.idFilter = idFilter;
     options.editingIdFilter = editingIdFilter;
+    options.showGraph = showGraph;
     if (isatty(STDOUT_FILENO)) {
         winsize dimensions{};
         const bool known = ioctl(STDOUT_FILENO, TIOCGWINSZ, &dimensions) == 0;
@@ -282,13 +283,15 @@ static void printNetworkMap(const NetworkSnapshot &snapshot,
 
 static void usage(const char *program)
 {
-    fprintf(stderr, "usage: %s <interface> [channel] [--frames] [--dwell-ms <milliseconds>]\n"
+    fprintf(stderr, "usage: %s <interface> [channel] [--frames] [--graph | --graph-stream] [--dwell-ms <milliseconds>]\n"
                     "  Live network map redraws on capture/input and refreshes each idle second.\n"
                     "  Without a channel, hop across all enabled frequencies supported by the adapter.\n"
                     "  A channel argument selects fixed-channel capture.\n"
                     "  --dwell-ms sets each channel visit (50-60000 ms, default 250); hopping only.\n"
                     "  --frames adds recent captured frame details below the statistics.\n"
-                    "  Terminal keys: n/p pages, r latest, q quit.\n"
+                    "  --graph starts in the live device graph.\n"
+                    "  --graph-stream sends live link samples to the graphical viewer.\n"
+                    "  Terminal keys: g toggles graph, n/p pages, r latest, q quit.\n"
                     "  / edits a live, case-sensitive ID filter; Backspace edits, Enter keeps, Esc clears.\n", program);
 }
 
@@ -305,6 +308,8 @@ int main(int argc, char **argv)
     const std::string ifname = argv[1];
     int channel = 0;
     bool printFrames = false;
+    bool showGraph = false;
+    bool graphStream = false;
     bool hasChannel = false;
     int dwellMilliseconds = 250;
     bool hasDwell = false;
@@ -312,6 +317,14 @@ int main(int argc, char **argv)
         const std::string argument = argv[i];
         if (argument == "--frames" && !printFrames) {
             printFrames = true;
+            continue;
+        }
+        if (argument == "--graph" && !showGraph) {
+            showGraph = true;
+            continue;
+        }
+        if (argument == "--graph-stream" && !graphStream) {
+            graphStream = true;
             continue;
         }
         if (argument == "--dwell-ms" && !hasDwell && i + 1 < argc) {
@@ -344,6 +357,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "--dwell-ms applies only to automatic channel hopping\n");
         return 1;
     }
+    if (graphStream && (showGraph || printFrames)) {
+        fprintf(stderr, "--graph-stream cannot be combined with --graph or --frames\n");
+        return 1;
+    }
 
     if (geteuid() != 0) {
         fprintf(stderr, "must run as root\n");
@@ -359,6 +376,8 @@ int main(int argc, char **argv)
     // Interruptions during monitor-mode setup must also reach restoration.
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
+    if (graphStream)
+        std::signal(SIGPIPE, onSignal);
 
     std::optional<ChannelHopper> hopper;
     if (!hasChannel) {
@@ -423,7 +442,7 @@ int main(int argc, char **argv)
     };
 
     NetworkMapModule networkMap;
-    TerminalInput terminalInput;
+    TerminalInput terminalInput(!graphStream);
     bool inputOpen = terminalInput.active();
     size_t page = 0;
     std::string idFilter;
@@ -469,9 +488,21 @@ int main(int argc, char **argv)
         }
         if (now >= nextRefresh) {
             networkMap.tick(now);
-            printNetworkMap(networkMap.snapshot(), now, ifname, captureStatus(),
-                            hopper.has_value(),
-                            screenOptions(page, recentFrames, idFilter, editingIdFilter));
+            const auto snapshot = networkMap.snapshot();
+            if (graphStream) {
+                const auto sample = renderGraphSample(snapshot, now);
+                if (std::fwrite(sample.data(), 1, sample.size(), stdout) != sample.size() ||
+                    std::fflush(stdout) != 0) {
+                    if (errno != EPIPE) {
+                        perror("graph stream");
+                        result = 1;
+                    }
+                    break;
+                }
+            } else {
+                printNetworkMap(snapshot, now, ifname, captureStatus(), hopper.has_value(),
+                                screenOptions(page, recentFrames, idFilter, editingIdFilter, showGraph));
+            }
             nextRefresh = now + std::chrono::seconds(1);
         }
 
@@ -543,6 +574,10 @@ int main(int argc, char **argv)
                     page = page ? page - 1 : 0;
                     break;
                 case 'r': page = 0; break;
+                case 'g':
+                    showGraph = !showGraph;
+                    page = 0;
+                    break;
                 case 'q': isRunning = 0; break;
                 case '/': editingIdFilter = true; break;
                 default:
@@ -585,13 +620,14 @@ int main(int argc, char **argv)
             }
         }
         // Coalesce capture bursts while keeping keyboard redraws immediate.
-        nextRefresh = std::min(nextRefresh,
-            NetworkMapModule::Clock::now() + std::chrono::milliseconds(100));
+        if (!graphStream)
+            nextRefresh = std::min(nextRefresh,
+                NetworkMapModule::Clock::now() + std::chrono::milliseconds(100));
     }
 
     close(sock);
     if (restoreManaged(ifname)) {
-        printf("\nrestored %s to managed mode\n", ifname.c_str());
+        fprintf(graphStream ? stderr : stdout, "\nrestored %s to managed mode\n", ifname.c_str());
     } else {
         fprintf(stderr, "failed to restore %s to managed mode\n", ifname.c_str());
         result = 1;

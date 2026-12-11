@@ -20,6 +20,7 @@ struct StatisticsScreenOptions {
     std::vector<std::string> recentFrames;
     std::string idFilter;
     bool editingIdFilter = false;
+    bool showGraph = false;
 };
 
 // Dimensions select a compact, paginated screen that cannot wrap or scroll.
@@ -29,3 +30,6 @@ std::string renderStatisticsScreen(const NetworkSnapshot& snapshot, NetworkTimeP
                                    const std::string& ifname,
                                    const std::string& captureStatus, bool hopping,
                                    const StatisticsScreenOptions& options = {});
+
+// One newline-delimited counter sample for the graphical viewer.
+std::string renderGraphSample(const NetworkSnapshot& snapshot, NetworkTimePoint now);
